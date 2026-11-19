@@ -784,32 +784,41 @@ class WebViewCaptureEngine(
                     "captures/${file.parentFile?.name}/${file.name}"
                 }.getOrNull()
             }
-            val bodyText = if (bodyFileRef != null) {
-                "[binary ${raw.size}B ${contentType.orEmpty().ifBlank { "unknown" }}] ${WebViewCapture.bodyFileMark(bodyFileRef)}"
-            } else {
-                decodeBody(raw, raw.size, contentType)
-            }
-            logStore.recordAsync(
+            // 解码 4MB 级正文和后续 redact 都放到写库线程，拦截线程只保留 raw 引用并立即回喂 WebView。
+            val rawForLog = raw
+            val contentTypeForLog = contentType
+            val kindForLog = kind
+            val bodyFileRefForLog = bodyFileRef
+            val durationMsForLog = System.currentTimeMillis() - startedAt
+            val finalUrlForLog = response.request.url.toString()
+            val sourceAnchorForLog = session.sourceAnchor
+            val contextIdForLog = session.contextId
+            logStore.recordAsync(buildDraft = {
+                val bodyText = if (bodyFileRefForLog != null) {
+                    "[binary ${rawForLog.size}B ${contentTypeForLog.orEmpty().ifBlank { "unknown" }}] ${WebViewCapture.bodyFileMark(bodyFileRefForLog)}"
+                } else {
+                    decodeBody(rawForLog, rawForLog.size, contentTypeForLog)
+                }
                 HttpLogRecorder.Draft(
                     method = method,
                     url = reqUrl,
-                    finalUrl = response.request.url.toString(),
+                    finalUrl = finalUrlForLog,
                     statusCode = statusCode,
-                    durationMs = System.currentTimeMillis() - startedAt,
+                    durationMs = durationMsForLog,
                     requestHeaders = reqHeaders,
                     responseHeaders = respHeaders,
                     // WebView 抓包供给行显式申请更大的独立正文上限（HttpLogCaps 钳制到 512K chars），
                     // 让整页 HTML/章节正文可回看；其余来源不传该参数、维持 8_192 旧口径。
                     bodyMaxChars = HttpLogCaps.MAX_WEBVIEW_BODY_CHARS,
                     responseBody = buildString {
-                        if (kind != WebViewCapture.ResourceKind.OTHER) append("[kind=${kind.name.lowercase()}] ")
+                        if (kindForLog != WebViewCapture.ResourceKind.OTHER) append("[kind=${kindForLog.name.lowercase()}] ")
                         append(bodyText)
                     },
-                    sourceAnchor = session.sourceAnchor,
-                    contextId = session.contextId,
+                    sourceAnchor = sourceAnchorForLog,
+                    contextId = contextIdForLog,
                     originKind = ORIGIN_WEBVIEW_RESOURCE,
                 )
-            )
+            })
             session.capturedRows.incrementAndGet()
 
             // 喂回 WebView：剥掉 OkHttp 已透明解压的 content-encoding / content-length。

@@ -63,15 +63,17 @@ internal class VerificationBrowserView(
             val token = generation
             val url = webView.url.orEmpty()
             if (!pageFailed && autoCompleteEligible() && WebBridgePolicy.isVerificationUrlAllowed(url)) {
-                webView.evaluateJavascript("JSON.stringify({ready:document.readyState==='complete',html:document.documentElement.outerHTML})") { raw ->
+                // 只回传 probe 需要的标量：仍在 JS 内读一次 outerHTML 以取长度和挑战标记，
+                // 但不把整页 DOM 送到主线程做 JSON.stringify 大包 + 二次 Gson 解析。
+                webView.evaluateJavascript(PROBE_TICK_JS) { raw ->
                     if (closing || destroyed || token != generation || webView.url != url) return@evaluateJavascript
                     runCatching {
                         val json = com.google.gson.JsonParser.parseString(com.google.gson.JsonParser.parseString(raw).asString).asJsonObject
-                        val html = json.get("html").asString
-                        val challenged = CHALLENGE.containsMatchIn(html)
+                        val htmlLength = json.get("htmlLength").asLong
+                        val challenged = json.get("challenged").asBoolean
                         // No task-bound retry verifier is installed for arbitrary sites.
                         // DOM observations alone intentionally remain manual (default evidence=null).
-                        if (probe.sample(url, html.length.toLong(), challenged, autoCompleteEligible(), json.get("ready").asBoolean && !pageFailed, android.os.SystemClock.elapsedRealtime())) {
+                        if (probe.sample(url, htmlLength, challenged, autoCompleteEligible(), json.get("ready").asBoolean && !pageFailed, android.os.SystemClock.elapsedRealtime())) {
                             cookieManager.flush()
                             handler.postDelayed({
                                 val valid = { !closing && !destroyed && token == generation && webView.url == url && !pageFailed && autoCompleteEligible() }
@@ -273,7 +275,8 @@ internal class VerificationBrowserView(
     companion object {
         // Scan the entire DOM, unlike the old first-20k marker heuristic. Password/login,
         // challenge and access-denied pages stay manual even when their size is stable.
-        private val CHALLENGE = Regex("Verify Yourself|WAF/VERIFY/CAPTCHA|cf-chl-|challenges\\.cloudflare\\.com|turnstile|altcha-widget|aegis_altcha|人机验证|安全验证|captcha|type\\s*=\\s*['\"]password|access denied|just a moment", RegexOption.IGNORE_CASE)
+        // 与原先 Kotlin CHALLENGE 正则同一模式，在 JS 内判定，避免把 outerHTML 回传到 Kotlin。
+        private const val PROBE_TICK_JS = "(function(){var html=document.documentElement.outerHTML;return JSON.stringify({ready:document.readyState==='complete',htmlLength:html.length,challenged:/Verify Yourself|WAF\\/VERIFY\\/CAPTCHA|cf-chl-|challenges\\.cloudflare\\.com|turnstile|altcha-widget|aegis_altcha|人机验证|安全验证|captcha|type\\s*=\\s*['\"]password|access denied|just a moment/i.test(html)});})()"
         /** 子资源拒绝响应：空体 403，明确告知页面「不给」，绝不回 null 去联网。 */
         private val BLOCKED_RESPONSE: WebResourceResponse by lazy {
             WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), null)

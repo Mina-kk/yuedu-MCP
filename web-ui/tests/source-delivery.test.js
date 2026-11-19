@@ -6,6 +6,12 @@ import SourcesPage from '../src/pages/SourcesPage.vue'
 import { deliverSources } from '../src/lib/source-delivery.js'
 import { createWebRuntimeBridge } from '../src/lib/bridge.js'
 import * as files from '../src/lib/files.js'
+import { groupSources } from '../src/lib/source-groups.js'
+function groupedList(items) {
+  const allGroups = groupSources(items)
+  const groups = allGroups.map(g => ({ domain: g.domain, total: g.total, latest: g.latest, items: g.items }))
+  return { groupByDomain: true, groups, groupTotal: allGroups.length, sourceTotal: items.length, total: items.length, offset: 0, limit: 20, hasMore: false, items: groups.flatMap(g => g.items) }
+}
 
 const RAW = ' \n{ "bookSourceName": "草稿", "weight": 12345678901234567891 }  \n'
 let createObjectURL, revokeObjectURL, click
@@ -55,7 +61,7 @@ it('真实浏览器详情按钮下载当前未保存草稿，不调用宿主交�
     state: reactive({ bridgeKind: 'web', runtimeConnected: true }), bridge,
     toast: vi.fn(), markPageDirty: vi.fn(), confirmDialog: vi.fn(),
     callTool: vi.fn(async name => ({ content: [{ type: 'text', text: name === 'list_sources'
-      ? JSON.stringify({ items: [{ projectId: 'p1', bookSourceName: '草稿', bookSourceUrl: 'https://source.example' }], total: 1, hasMore: false })
+      ? JSON.stringify(groupedList([{ projectId: 'p1', bookSourceName: '草稿', bookSourceUrl: 'https://source.example', updatedAt: 1 }]))
       : RAW }] }))
   }
   const wrapper = mount(SourcesPage, { props: { store } })

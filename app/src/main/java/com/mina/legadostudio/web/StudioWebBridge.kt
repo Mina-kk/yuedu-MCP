@@ -236,6 +236,7 @@ internal class StudioWebBridge(
         }
         WebBridgeProtocol.M_FILE_EXPORT -> fileExport(params)
         WebBridgeProtocol.M_FILE_IMPORT -> fileImport()
+        WebBridgeProtocol.M_FILE_IMPORT_SOURCES -> fileImportSources()
         WebBridgeProtocol.M_THEME -> theme(params)
         WebBridgeProtocol.M_NOTIFICATION_REQUEST, WebBridgeProtocol.M_NOTIFICATION_SETTINGS,
         WebBridgeProtocol.M_NOTIFICATION_CHANNEL, WebBridgeProtocol.M_OVERLAY_SETTINGS,
@@ -685,7 +686,21 @@ internal class StudioWebBridge(
                     return null
                 }
 
+                override fun supportsBatchDelete(kind: String): Boolean = kind == "operation" || kind == "http"
+
+                override suspend fun deleteMany(kind: String, ids: List<String>) {
+                    if (kind != "operation" && kind != "http") {
+                        ids.forEach { delete(kind, it) }
+                        return
+                    }
+                    val allowed = ids.filter { blockedReason(kind, it) == null }.map { it.toLong() }.distinct()
+                    allowed.chunked(900).forEach { chunk ->
+                        if (kind == "operation") dao.deleteOperationLogs(chunk) else dao.deleteHttpLogs(chunk)
+                    }
+                }
+
                 override suspend fun delete(kind: String, id: String) {
+
                     // Recheck immediately before touching data, not just at batch start.
                     check(blockedReason(kind, id) == null)
                     when (kind) {
@@ -845,6 +860,69 @@ internal class StudioWebBridge(
         return obj
     }
 
+    private suspend fun fileImportSources(): JsonElement {
+        val host = safHost ?: throw BridgeFailure(WebBridgeProtocol.ERR_UNSUPPORTED, "当前系统不支持文件选择")
+        val result = try {
+            host.importSourcesFile(
+                com.mina.legadostudio.domain.SourceBatchImporter.MAX_SOURCE_IMPORT_BYTES,
+                java.io.File(app.cacheDir, "source-imports"),
+            )
+        } catch (cancelled: SafLauncher.Cancelled) {
+            return JsonObject().apply { addProperty("cancelled", true) }
+        } catch (error: java.io.IOException) {
+            throw BridgeFailure(WebBridgeProtocol.ERR_PAYLOAD_TOO_LARGE, error.message ?: "读取导入文件失败")
+        } catch (error: IllegalArgumentException) {
+            throw BridgeFailure(WebBridgeProtocol.ERR_PAYLOAD_TOO_LARGE, error.message ?: "导入文件超过上限")
+        }
+        try {
+            val report = try {
+                com.mina.legadostudio.domain.SourceBatchImporter.importFile(result.file, result.bytes) { src ->
+                    saveImportedSource(src)
+                }
+            } catch (error: Exception) {
+                throw BridgeFailure(WebBridgeProtocol.ERR_BAD_PARAMS, error.message ?: "导入文件不是合法 JSON")
+            }
+            return JsonObject().apply {
+                addProperty("name", result.name)
+                addProperty("total", report.total)
+                addProperty("saved", report.saved)
+                addProperty("failed", report.failed)
+                add("failures", com.google.gson.JsonArray().apply { report.failures.forEach { add(it) } })
+            }
+        } finally {
+            result.file.delete()
+        }
+    }
+
+    private suspend fun saveImportedSource(src: String): com.mina.legadostudio.domain.SourceBatchImporter.SaveOutcome {
+        val obj = com.google.gson.JsonParser.parseString(src).asJsonObject
+        val objectBytes = com.mina.legadostudio.domain.SourceBatchImporter.utf8ByteLength(src)
+        if (objectBytes > com.mina.legadostudio.domain.SourceBatchImporter.MAX_SOURCE_IMPORT_BYTES.toLong()) {
+            return com.mina.legadostudio.domain.SourceBatchImporter.SaveOutcome(
+                saved = false,
+                error = com.mina.legadostudio.domain.SourceBatchImporter.oversizeObjectMessage(objectBytes),
+            )
+        }
+        val report = app.validator.validate(src)
+        if (!report.isValid) {
+            return com.mina.legadostudio.domain.SourceBatchImporter.SaveOutcome(
+                saved = false,
+                error = "书源验证未通过：${app.gson.toJson(report.issues)}",
+            )
+        }
+        val sourceUrl = obj.get("bookSourceUrl")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+        val identityKey = com.mina.legadostudio.mcp.SourceListGrouping.identityKey(obj, sourceUrl)
+        val existing = app.projects.listByIdentityKey(identityKey)
+        val now = System.currentTimeMillis()
+        val decision = runCatching {
+            com.mina.legadostudio.mcp.McpSourceTools.decideSave(obj, false, existing, now, rawSource = src)
+        }.getOrElse {
+            com.mina.legadostudio.mcp.McpSourceTools.decideSave(obj, false, existing, now, rawSource = null)
+        }
+        val saved = app.projects.save(decision.project)
+        return com.mina.legadostudio.domain.SourceBatchImporter.SaveOutcome(saved = true, projectId = saved.id)
+    }
+
     /** null = 宿主未接 SAF（明确回 unsupported，不假装成功）。 */
     @Volatile private var safHost: SafHost? = null
 
@@ -970,6 +1048,8 @@ internal interface SafHost {
     suspend fun exportFile(file: java.io.File, name: String, mime: String)
     suspend fun export(request: SafRequest.Export)
     suspend fun import(): SafImportResult
+    suspend fun importLimited(maxBytes: Int): SafImportResult
+    suspend fun importSourcesFile(maxBytes: Int, directory: java.io.File): SafImportFile
 }
 
 /** Wire keys must not depend on R8-renamable DTO fields, including nested failures. */

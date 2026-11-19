@@ -2,6 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import SourcesPage from '../src/pages/SourcesPage.vue'
 import SourceManagement from '../src/components/sourceManagement.vue'
+import { groupSources } from '../src/lib/source-groups.js'
+function groupedList(items) {
+  const allGroups = groupSources(items)
+  const groups = allGroups.map(g => ({ domain: g.domain, total: g.total, latest: g.latest, items: g.items }))
+  return { groupByDomain: true, groups, groupTotal: allGroups.length, sourceTotal: items.length, total: items.length, offset: 0, limit: 20, hasMore: false, items: groups.flatMap(g => g.items) }
+}
 enableAutoUnmount(afterEach)
 const raw = ' {"bookSourceUrl":"https://a.example","weight":12345678901234567890} '
 const targets = [{ packageName: 'reader.one', label: '阅读一' }, { packageName: 'reader.two', label: '阅读二' }]
@@ -11,7 +17,7 @@ const button = (w, text) => w.findAll('button').find(b => b.isVisible() && b.tex
 const modal = () => document.querySelector('.reader-import-dialog[role="dialog"]')
 function setup(deliver, component = SourcesPage, extra = {}) {
  const store = { state: { bridgeKind: 'android' }, toast: vi.fn(), markPageDirty: vi.fn(), confirmDialog: vi.fn(),
-  callTool: vi.fn(async name => ({ content: [{ type: 'text', text: name === 'get_source' ? raw : JSON.stringify({ total: 2, hasMore: false, items: ['p1','p2'].map(projectId => ({ projectId, bookSourceName: projectId })) }) }] })),
+  callTool: vi.fn(async name => ({ content: [{ type: 'text', text: name === 'get_source' ? raw : JSON.stringify(groupedList(['p1','p2'].map(projectId => ({ projectId, bookSourceName: projectId, bookSourceUrl: '', updatedAt: 1 })))) }] })),
   bridge: { call: vi.fn((method, params) => deliver(params, method)) } }
  return { store, wrapper: mount(component, { attachTo: document.body, props: { store, ...extra } }) }
 }

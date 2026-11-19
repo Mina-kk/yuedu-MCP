@@ -29,14 +29,31 @@ export function groupSources(rows) {
 // Source-list references use TaskContextStore.read: body is a UTF-16 character slice.
 // Bound one referenced summary result, not the size of the user's source library.
 const MAX_RESULT_CHARS = 8 * 1024 * 1024
+export function listErrorMessage(data, text) {
+  if (data && typeof data.error === 'string' && data.error) return data.error
+  if (typeof text === 'string' && text.trim()) return text
+  return ''
+}
+export function listCountsFromPayload(data) {
+  if (!data || typeof data !== 'object') return null
+  const sourceTotal = Number.isSafeInteger(data.sourceTotal) ? data.sourceTotal : (Number.isSafeInteger(data.total) ? data.total : null)
+  const groupTotal = Number.isSafeInteger(data.groupTotal) ? data.groupTotal : null
+  if (sourceTotal == null && groupTotal == null) return null
+  return { sourceTotal, groupTotal }
+}
 export async function readSourceListResult(parsed, readResult, isCurrent = () => true) {
   function dataOf(response) {
-    if (response.threw || response.isError) throw new Error(response.threw || response.text || '书源列表读取失败')
+    if (response.threw || response.isError) throw new Error(response.threw || listErrorMessage(response.data, response.text) || '书源列表读取失败')
     return response.data
   }
   const data = dataOf(parsed)
+  if (data == null) throw new Error(parsed.text || '书源列表读取失败')
+  if (data.error && !data.resultId && !data.resultContextId) throw new Error(listErrorMessage(data, parsed.text))
   if (!data?.resultId && !data?.resultContextId) return data
-  const { resultId, resultContextId, resultChars, totalChars } = data
+  const resultId = data.resultId
+  const resultContextId = data.resultContextId
+  const resultChars = Number(data.resultChars)
+  const totalChars = data.totalChars == null ? resultChars : Number(data.totalChars)
   if (typeof resultId !== 'string' || !resultId || typeof resultContextId !== 'string' || !resultContextId || !Number.isSafeInteger(resultChars) || resultChars <= 0 || resultChars > MAX_RESULT_CHARS || totalChars !== resultChars) throw new Error('书源列表引用无效或超过读取上限')
   const chunks = []
   let offset = 0
@@ -67,5 +84,49 @@ export function validateSourcePage(data, { total, offset, seen, limit }) {
   const nextOffset = offset + data.items.length
   if (nextOffset > data.total || data.hasMore !== (nextOffset < data.total)) throw new Error('书源列表分页与总数不一致')
   if (data.hasMore && !data.items.length) throw new Error('书源列表分页未前进')
+  return { items: data.items, total: data.total, hasMore: data.hasMore, nextOffset }
+}
+
+export function validateSourceGroupPage(data, { offset, limit }) {
+  if (data?.resultId || data?.resultContextId) throw new Error('书源列表引用尚未展开')
+  if (data?.error) throw new Error(listErrorMessage(data))
+  if (!data || data.groupByDomain !== true || !Array.isArray(data.groups) || typeof data.hasMore !== 'boolean') {
+    throw new Error('书源分组分页格式错误')
+  }
+  if (!Number.isSafeInteger(data.groupTotal) || data.groupTotal < 0) throw new Error('书源分组总数无效')
+  if (!Number.isSafeInteger(data.sourceTotal) || data.sourceTotal < 0) throw new Error('书源条数无效')
+  if (data.groups.length > limit) throw new Error('书源分组分页超过请求上限')
+  const seen = new Set()
+  for (const group of data.groups) {
+    if (typeof group?.domain !== 'string' || !group.domain) throw new Error('书源分组域名无效')
+    if (!Number.isSafeInteger(group.total) || group.total < 0 || !Array.isArray(group.items) || group.items.length > group.total) {
+      throw new Error('书源分组条目无效')
+    }
+    if (!group.latest || typeof group.latest.projectId !== 'string' || !group.latest.projectId) throw new Error('书源分组缺少 latest')
+    if (group.items.length && group.items[0].projectId !== group.latest.projectId) throw new Error('书源分组 latest 必须是组内最新一条')
+    for (const row of group.items) {
+      if (typeof row?.projectId !== 'string' || !row.projectId.trim() || seen.has(row.projectId)) throw new Error('书源分组分页重复或项目 ID 无效')
+      seen.add(row.projectId)
+    }
+  }
+  const nextOffset = offset + data.groups.length
+  if (nextOffset > data.groupTotal || data.hasMore !== (nextOffset < data.groupTotal)) throw new Error('书源分组分页与总数不一致')
+  if (data.hasMore && !data.groups.length) throw new Error('书源分组分页未前进')
+  return { groups: data.groups, groupTotal: data.groupTotal, sourceTotal: data.sourceTotal, hasMore: data.hasMore, nextOffset }
+}
+
+export function validateSourceDomainPage(data, { domain, offset, limit }) {
+  if (!data || data.groupByDomain !== true || data.domain !== domain || !Array.isArray(data.items) || typeof data.hasMore !== 'boolean') {
+    throw new Error('书源分组条目分页格式错误')
+  }
+  if (!Number.isSafeInteger(data.total) || data.total < 0 || data.items.length > limit) throw new Error('书源分组条目无效')
+  const seen = new Set()
+  for (const row of data.items) {
+    if (typeof row?.projectId !== 'string' || !row.projectId.trim() || seen.has(row.projectId)) throw new Error('书源分组条目重复或项目 ID 无效')
+    seen.add(row.projectId)
+  }
+  const nextOffset = offset + data.items.length
+  if (nextOffset > data.total || data.hasMore !== (nextOffset < data.total)) throw new Error('书源分组条目分页与总数不一致')
+  if (data.hasMore && !data.items.length) throw new Error('书源分组条目分页未前进')
   return { items: data.items, total: data.total, hasMore: data.hasMore, nextOffset }
 }

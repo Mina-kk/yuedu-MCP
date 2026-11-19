@@ -48,6 +48,18 @@ fun Application.configureStudioMcp(
     intercept(ApplicationCallPipeline.Plugins) {
         context.response.header(HttpHeaders.CacheControl, "no-store")
         if (context.request.path() == "/health") return@intercept
+        val contentLength = context.request.header(HttpHeaders.ContentLength)?.toLongOrNull()
+        // 书源单条/合集上限 100MiB，另留 JSON-RPC 信封余量；未知长度的分块请求由 SDK 读入后再由 save_source 校验。
+        val maxMcpBytes = com.mina.legadostudio.domain.SourceBatchImporter.MAX_SOURCE_IMPORT_BYTES.toLong() + 16L * 1024 * 1024
+        if (contentLength != null && contentLength > maxMcpBytes) {
+            logRejectThrottled("mcp payload too large", "contentLength=$contentLength path=${context.request.path()}")
+            context.respondText(
+                "MCP 请求体超过 100MB 书源上限",
+                status = HttpStatusCode.PayloadTooLarge,
+            )
+            finish()
+            return@intercept
+        }
         val config = configProvider()
         if (config.tokenRequired) {
             // MCP 规范（Streamable HTTP）：只认标准 Authorization: Bearer 头

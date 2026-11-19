@@ -78,7 +78,7 @@ class WebBridgeProtocolTest {
             "tools.list", "tools.call",
             "verification.list", "verification.open", "verification.complete",
             "verification.clear", "verification.close", "verification.browser.close",
-            "file.export", "file.import", "app.theme", "app.exit",
+            "file.export", "file.import", "file.importSources", "app.theme", "app.exit",
         )
         contractMethods.forEach { method ->
             assertTrue("$method must be allowlisted", WebBridgeProtocol.isAllowedMethod(method))

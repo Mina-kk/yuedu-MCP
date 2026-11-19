@@ -6,10 +6,11 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.mina.legadostudio.mcp.SourceListGrouping
 
 @Database(
     entities = [ProjectEntity::class, SourceRevisionEntity::class, HttpLogEntity::class, VerificationSessionEntity::class, OperationLogEntity::class, DiagnosticSnapshotEntity::class],
-    version = 13,
+    version = 15,
     exportSchema = true,
 )
 abstract class StudioDatabase : RoomDatabase() {
@@ -41,9 +42,46 @@ abstract class StudioDatabase : RoomDatabase() {
             }
         }
 
+        /** v13 → v14：为 projects.updatedAt 建索引，支撑 list_sources 按更新时间排序分页，避免每页全表排序。 */
+        private val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_projects_updatedAt` ON `projects` (`updatedAt`)")
+            }
+        }
+
+        /**
+         * v14 → v15：projects 增加 domainKey / identityKey 并回填。
+         * 非破坏性：保留全部行与 sourceJson；键由既有 siteUrl / sourceJson 计算，供分组分页与保存候选查询。
+         */
+        private val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `projects` ADD COLUMN `domainKey` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `projects` ADD COLUMN `identityKey` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_projects_domainKey` ON `projects` (`domainKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_projects_identityKey` ON `projects` (`identityKey`)")
+                val cursor = db.query("SELECT `id`, `siteUrl`, `sourceJson` FROM `projects`")
+                try {
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getString(0)
+                        val siteUrl = cursor.getString(1).orEmpty()
+                        val sourceJson = cursor.getString(2).orEmpty()
+                        val domain = SourceListGrouping.domainKey(siteUrl)
+                        val identity = SourceListGrouping.identityKey(siteUrl, sourceJson)
+                        db.execSQL(
+                            "UPDATE `projects` SET `domainKey` = ?, `identityKey` = ? WHERE `id` = ?",
+                            arrayOf(domain, identity, id),
+                        )
+                    }
+                } finally {
+                    cursor.close()
+                }
+            }
+        }
+
         fun get(context: Context): StudioDatabase = instance ?: synchronized(this) {
+            StudioSqliteLimits.applyCursorWindowSize()
             instance ?: Room.databaseBuilder(context.applicationContext, StudioDatabase::class.java, "studio-v1.db")
-                .addMigrations(MIGRATION_11_12, MIGRATION_12_13)
+                .addMigrations(MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15)
                 // A version mismatch must fail closed rather than erase saved sources.
                 .build().also { instance = it }
         }

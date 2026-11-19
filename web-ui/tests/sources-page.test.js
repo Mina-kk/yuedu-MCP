@@ -3,6 +3,8 @@ import { enableAutoUnmount, mount, flushPromises } from '@vue/test-utils'
 enableAutoUnmount(afterEach)
 import { createStore } from '../src/store.js'
 import SourcesPage from '../src/pages/SourcesPage.vue'
+import { groupSources } from '../src/lib/source-groups.js'
+import { sourceJsonSlices, MAX_SOURCE_IMPORT_BYTES } from '../src/lib/files.js'
 
 // 书源页：save_source 后必须 get_source 回读；冲突不自动覆盖；
 // 保存提交的是用户原文（不做重新序列化，避免 >2^53 数字丢精度）。
@@ -48,7 +50,44 @@ async function mountPage(handlers) {
 }
 
 const result = (data) => ({ content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data) }] })
-const summaries = (rows) => async ({ offset = 0, limit = 1000 }) => result({ total: rows.length, hasMore: offset + limit < rows.length, items: rows.slice(offset, offset + limit) })
+const notFound = () => ({ content: [{ type: 'text', text: '未找到书源' }], isError: true })
+function foldLatest(rows) {
+  const map = new Map()
+  for (const row of rows) {
+    const key = String(row.bookSourceUrl || '').trim()
+    const prev = map.get(key)
+    if (!prev || (Number(row.updatedAt) || 0) >= (Number(prev.updatedAt) || 0)) map.set(key, row)
+  }
+  return [...map.values()]
+}
+function filterQuery(rows, query) {
+  const q = String(query || '').trim()
+  if (!q) return rows
+  const needle = q.toLowerCase()
+  return rows.filter((row) => String(row.bookSourceName || '').toLowerCase().includes(needle) || String(row.bookSourceUrl || '').toLowerCase().includes(needle))
+}
+function groupedPayload(rows, args = {}) {
+  const { offset = 0, limit = 20, query, latestOnly, domain, groupItemLimit = 20 } = args
+  let items = latestOnly ? foldLatest(rows) : rows.slice()
+  items = filterQuery(items, query)
+  const allGroups = groupSources(items)
+  if (domain) {
+    const group = allGroups.find((g) => g.domain === domain)
+    const total = group?.total || 0
+    const slice = (group?.items || []).slice(offset, offset + limit)
+    return {
+      groupByDomain: true, domain, items: slice, total, hasMore: offset + slice.length < total,
+      groupTotal: allGroups.length, sourceTotal: items.length, latest: group?.latest || null, offset, limit,
+    }
+  }
+  const page = allGroups.slice(offset, offset + limit)
+  const groups = page.map((g) => ({ domain: g.domain, total: g.total, latest: g.latest, items: g.items.slice(0, groupItemLimit) }))
+  return {
+    groupByDomain: true, groups, groupTotal: allGroups.length, sourceTotal: items.length, total: items.length,
+    offset, limit, hasMore: offset + page.length < allGroups.length, items: groups.flatMap((g) => g.items),
+  }
+}
+const summaries = (rows) => async (args = {}) => result(groupedPayload(rows, args))
 const siteRows = (count) => Array.from({ length: count }, (_, i) => ({ ...LIST.items[0], projectId: `site-${i}`, bookSourceUrl: `https://site-${i}.example` }))
 const button = (wrapper, text) => wrapper.findAll('button').find((b) => b.isVisible() && b.text() === text)
 async function selectAll(wrapper) {
@@ -70,7 +109,7 @@ async function acceptDialog(store) {
 describe('SourcesPage', () => {
   it('折叠再展开高级面板保留过滤与分析快照，不重置用户决定', async () => {
     const { wrapper, bridge } = await mountPage({
-      list_sources: async () => result(LIST),
+      list_sources: summaries(LIST.items),
       'sources.analyze': async () => ({ token: 'snapshot-persist', total: 1, keptCount: 1, excludedCount: 0, groups: [], kept: [], excluded: [], clusters: [], conflicts: [] }),
       'sources.deliver': async () => ({ copied: true })
     })
@@ -89,7 +128,7 @@ describe('SourcesPage', () => {
     ['copy', '复制', { copied: false }], ['save', '导出', { saved: 'true' }],
     ['share', '分享', { launched: false }], ['save', '导出', { cancelled: true, saved: true }]
   ])('单条%s失败/取消不报成功也不打开详情', async (action, label, receipt) => {
-    const { wrapper, bridge, store } = await mountPage({ list_sources: async () => result(LIST), 'sources.deliver': async () => receipt })
+    const { wrapper, bridge, store } = await mountPage({ list_sources: summaries(LIST.items), 'sources.deliver': async () => receipt })
     await button(wrapper.find('.source-entry'), label).trigger('click'); await flushPromises()
     expect(bridge.calls.at(-1)).toEqual(['sources.deliver', { projectIds: ['p1'], action }])
     expect(store.state.toast).toBeNull()
@@ -99,7 +138,7 @@ describe('SourcesPage', () => {
   it('列表交付期间防重，返回列表保留选择和原滚动', async () => {
     let finish
     const { wrapper, bridge } = await mountPage({
-      list_sources: async () => result(LIST), get_source: async () => result(RAW),
+      list_sources: summaries(LIST.items), get_source: async () => result(RAW),
       'sources.deliver': () => new Promise(resolve => { finish = resolve })
     })
     await selectAll(wrapper)
@@ -118,7 +157,7 @@ describe('SourcesPage', () => {
   })
   it('单条更多中的导入阅读保留精确ID，选包只报告待确认', async () => {
     const { wrapper, bridge, store } = await mountPage({
-      list_sources: async () => result(LIST),
+      list_sources: summaries(LIST.items),
       'sources.deliver': async ({ action }) => action === 'targets' ? { targets: [{ packageName: 'reader.test', label: '阅读测试' }, { packageName: 'reader.other', label: '另一阅读' }] } : { launched: true, confirmed: false, confirmation: 'pending_user' }
     })
     await wrapper.find('[data-source-more]').trigger('click')
@@ -151,7 +190,7 @@ describe('SourcesPage', () => {
   }, 30000)
   it('详情常用动作位于JSON之前，交付当前未保存草稿且不偷偷保存或重排大整数', async () => {
     const { wrapper, bridge, store } = await mountPage({
-      list_sources: async () => result(LIST), get_source: async () => result(RAW),
+      list_sources: summaries(LIST.items), get_source: async () => result(RAW),
       'sources.deliver': async ({ action }) => ({ copied: action === 'copy', saved: action === 'save', launched: action === 'share' })
     })
     await wrapper.find('.source-row').trigger('click'); await flushPromises()
@@ -234,14 +273,14 @@ describe('SourcesPage', () => {
     expect(bridge.calls.some(([method]) => ['get_source', 'sources.analyze', 'save_source'].includes(method))).toBe(false)
   })
   it('详情删除失败仍显示持久错误', async () => {
-    const { wrapper, store } = await mountPage({ list_sources: async () => result(LIST), get_source: async () => result(RAW), delete_projects: async () => { throw new Error('删除断线') } })
+    const { wrapper, store } = await mountPage({ list_sources: summaries(LIST.items), get_source: async () => result(RAW), delete_projects: async () => { throw new Error('删除断线') } })
     await wrapper.find('.source-row').trigger('click'); await flushPromises()
     await wrapper.findAll('button').find(b => b.isVisible() && b.text() === '删除书源').trigger('click')
     await acceptDialog(store)
     expect(wrapper.findAll('[role="alert"]').some(e => e.isVisible() && e.text().includes('删除未完全确认'))).toBe(true)
   })
   it('独立详情仍提供可见的单条删除入口', async () => {
-    const { wrapper, store } = await mountPage({ list_sources: async () => result(LIST), get_source: async () => result(RAW) })
+    const { wrapper, store } = await mountPage({ list_sources: summaries(LIST.items), get_source: async () => result(RAW) })
     await wrapper.find('.source-row').trigger('click'); await flushPromises()
     const remove = wrapper.findAll('button').find(b => b.isVisible() && b.text() === '删除书源')
     expect(remove).toBeTruthy()
@@ -251,7 +290,7 @@ describe('SourcesPage', () => {
 
   it.each([true, false])('加载时可返回，迟到回包不重开详情；失败可见=%s', async (fail) => {
     let finish
-    const { wrapper } = await mountPage({ list_sources: async () => result(LIST), get_source: () => new Promise(resolve => { finish = resolve }) })
+    const { wrapper } = await mountPage({ list_sources: summaries(LIST.items), get_source: () => new Promise(resolve => { finish = resolve }) })
     await wrapper.find('.source-row').trigger('click')
     expect(wrapper.find('.source-row').isVisible()).toBe(false)
     expect(wrapper.find('[data-detail-back]').exists()).toBe(true)
@@ -271,7 +310,7 @@ describe('SourcesPage', () => {
   })
 
   it('系统返回保护未保存内容，取消保留、确认才退出', async () => {
-    const { wrapper, store } = await mountPage({ list_sources: async () => result(LIST), get_source: async () => result(RAW) })
+    const { wrapper, store } = await mountPage({ list_sources: summaries(LIST.items), get_source: async () => result(RAW) })
     await wrapper.find('.source-row').trigger('click'); await flushPromises()
     await wrapper.find('textarea').setValue('未保存草稿')
     expect(wrapper.vm.handleBack()).toBe(true)
@@ -286,7 +325,7 @@ describe('SourcesPage', () => {
   })
 
   it('详情独立展示，顶部返回恢复列表与滚动且不聚焦表单', async () => {
-    const { wrapper } = await mountPage({ list_sources: async () => result(LIST), get_source: async () => result(RAW) })
+    const { wrapper } = await mountPage({ list_sources: summaries(LIST.items), get_source: async () => result(RAW) })
     const page = wrapper.find('.page').element
     page.scrollTop = 320
     const list = wrapper.find('.source-row').element.parentElement
@@ -305,40 +344,35 @@ describe('SourcesPage', () => {
     expect(wrapper.vm.handleBack()).toBe(false)
   })
 
-  it('回读总数与枚举不一致不能清除选择或报成功', async () => {
+  it('删除后 get_source 仍能读到该书源时不能清除选择或报成功', async () => {
     let deleted = false
     const { wrapper, store } = await mountPage({
-      list_sources: async () => result(deleted ? { total: 1, hasMore: false, items: [] } : LIST),
+      list_sources: async (args) => summaries(LIST.items)(args),
+      get_source: async ({ key }) => key === 'p1' ? result(RAW) : notFound(),
       delete_projects: async () => { deleted = true; return result('已删除 1 个项目') }
     })
     await selectAll(wrapper)
     await button(wrapper, '删除选中').trigger('click'); await acceptDialog(store)
+    expect(deleted).toBe(true)
     expect(store.state.toast.kind).toBe('err')
     expect(wrapper.text()).toContain('已选 1 条')
   })
-  it('回读重复分页时停止并保留选择，不把分页不完整当作删除成功', async () => {
-    let deleted = false
-    let reads = 0
+  it('删除后 get_source 回读失败时保留选择，不宣称成功', async () => {
     const { wrapper, store } = await mountPage({
-      list_sources: async () => {
-        if (!deleted) return result(LIST)
-        reads += 1
-        // 第三页是保护测试的有限边界；实现应在第二次重复页即停止。
-        return result({ total: 3, hasMore: reads < 3, items: [{ ...LIST.items[0], projectId: 'other' }] })
-      },
-      delete_projects: async () => { deleted = true; return result('已删除 1 个项目') }
+      list_sources: summaries(LIST.items),
+      get_source: async () => { throw new Error('回读断线') },
+      delete_projects: async () => result('已删除 1 个项目')
     })
     await selectAll(wrapper)
     await button(wrapper, '删除选中').trigger('click'); await acceptDialog(store)
     expect(store.state.toast.kind).toBe('err')
-    expect(reads).toBe(2)
     expect(wrapper.text()).toContain('已选 1 条')
   })
   it('列表刷新返回非 JSON 不可宣称删除成功', async () => {
     let deleted = false
-    let reads = 0
     const { wrapper, store } = await mountPage({
-      list_sources: async () => !deleted ? result(LIST) : (++reads === 1 ? result({ total: 0, hasMore: false, items: [] }) : result('非法回包')),
+      list_sources: async (args) => deleted ? result('非法回包') : summaries(LIST.items)(args),
+      get_source: async () => deleted ? notFound() : result(RAW),
       delete_projects: async () => { deleted = true; return result('已删除 1 个项目') }
     })
     await requestDelete(wrapper); await acceptDialog(store)
@@ -349,8 +383,8 @@ describe('SourcesPage', () => {
     let resolveDelete
     let deleted = false
     const { wrapper, store, bridge } = await mountPage({
-      list_sources: async () => result(deleted ? { total: 0, hasMore: false, items: [] } : LIST),
-      get_source: async () => result(RAW),
+      list_sources: async (args) => summaries(deleted ? [] : LIST.items)(args),
+      get_source: async () => deleted ? notFound() : result(RAW),
       delete_projects: () => new Promise((resolve) => { resolveDelete = () => { deleted = true; resolve(result('已删除 1 个项目')) } })
     })
     await wrapper.find('.source-row').trigger('click'); await flushPromises()
@@ -375,10 +409,13 @@ describe('SourcesPage', () => {
     let attempted = false
     const rows = [LIST.items[0], { ...LIST.items[0], projectId: 'p2', bookSourceUrl: 'https://b.example' }]
     const { wrapper, store } = await mountPage({
-      list_sources: async () => {
-        if (attempted && mode === 'readback') throw new Error('回读断线')
-        const remaining = attempted && mode === 'partial' ? [rows[1]] : rows
-        return result({ total: remaining.length, hasMore: false, items: remaining })
+      list_sources: summaries(rows),
+      get_source: async ({ key }) => {
+        if (!attempted) return result(RAW)
+        if (mode === 'readback') throw new Error('回读断线')
+        if (mode === 'partial') return key === 'p1' ? notFound() : result(RAW)
+        if (mode === 'still-present') return result(RAW)
+        return notFound()
       },
       delete_projects: async () => {
         attempted = true
@@ -392,24 +429,30 @@ describe('SourcesPage', () => {
     expect(wrapper.text()).toContain('删除未完全确认')
     expect(wrapper.text()).toContain(mode === 'partial' ? '已选 1 条' : '已选 2 条')
   })
-  it('删除末页后回退有效页，全库回读不受搜索和最新版本折叠影响', async () => {
+  it('删除末页后回退有效页，用 get_source 确认而不是整库翻页', async () => {
     let deleted = false
+    const rows = [...siteRows(20), LIST.items[0]]
     const { wrapper, store, bridge } = await mountPage({
-      list_sources: async (args) => summaries([...siteRows(20), ...(deleted ? [] : LIST.items)])(args),
+      list_sources: async (args) => summaries(deleted ? siteRows(20) : rows)(args),
+      get_source: async ({ key }) => (deleted && key === 'p1') ? notFound() : result(RAW),
       delete_projects: async () => { deleted = true; return result('已删除 1 个项目') }
     })
     await button(wrapper, '下一页').trigger('click'); await flushPromises()
     await requestDelete(wrapper); await acceptDialog(store)
     expect(wrapper.text()).toContain('偏移 0')
     expect(wrapper.findAll('.source-row')).toHaveLength(20)
-    const calls = bridge.calls.slice(bridge.calls.findIndex(([m]) => m === 'delete_projects') + 1)
-    expect(calls[0]).toEqual(['list_sources', { limit: 20, offset: 0, latestOnly: false }])
+    const afterDelete = bridge.calls.slice(bridge.calls.findIndex(([m]) => m === 'delete_projects') + 1)
+    expect(afterDelete[0][0]).toBe('get_source')
+    expect(afterDelete[0][1]).toEqual({ key: 'p1' })
+    expect(afterDelete.some(([m, a]) => m === 'list_sources' && a.groupByDomain === true && a.limit === 20)).toBe(true)
+    expect(afterDelete.some(([m, a]) => m === 'list_sources' && a.limit === 20000)).toBe(false)
   })
   it('全选仅当前页、取消和计数，批量确认后精确删除选中项目', async () => {
     const rows = [LIST.items[0], { ...LIST.items[0], projectId: 'p2', bookSourceUrl: 'https://b.example' }]
     let deleted = false
     const { wrapper, store, bridge } = await mountPage({
       list_sources: async (args) => summaries(deleted ? [{ ...rows[0], projectId: 'unloaded', updatedAt: 0 }] : [...rows, { ...rows[0], projectId: 'unloaded', updatedAt: 0 }])(args),
+      get_source: async ({ key }) => (deleted && (key === 'p1' || key === 'p2')) ? notFound() : result(RAW),
       delete_projects: async () => { deleted = true; return result('已删除 2 个项目') }
     })
     await button(wrapper, '管理').trigger('click')
@@ -430,7 +473,8 @@ describe('SourcesPage', () => {
   it('单条删除精确 projectId，确认不可恢复且不删除阅读端，真实文本回执后回读', async () => {
     let deleted = false
     const { wrapper, store, bridge } = await mountPage({
-      list_sources: async () => result(deleted ? { total: 0, hasMore: false, items: [] } : LIST),
+      list_sources: async (args) => summaries(deleted ? [] : LIST.items)(args),
+      get_source: async ({ key }) => (deleted && key === 'p1') ? notFound() : result(RAW),
       delete_projects: async ({ ids }) => { expect(ids).toEqual(['p1']); deleted = true; return result('已删除 1 个项目') }
     })
     await button(wrapper, '更多').trigger('click')
@@ -449,21 +493,43 @@ describe('SourcesPage', () => {
     expect(wrapper.findAll('.source-row')).toHaveLength(0)
     expect(store.state.toast.text).toContain('已删除')
   })
-  it('导入数组逐项提交原文字符串，保留大整数与转义文本', async () => {
+  it('导入数组切分保留大整数与转义原文', () => {
     const SECOND = '{ "bookSourceName": "另一源", "bookSourceUrl": "https://b.example", "weight": 12345678901234567891 }'
-    const { wrapper, bridge } = await mountPage({
-      list_sources: async () => ({ content: [{ type: 'text', text: JSON.stringify(LIST) }] }),
-      'file.import': async () => ({ name: 'sources.json', text: `[\n${RAW},\n${SECOND}\n]` }),
-      save_source: async () => ({ content: [{ type: 'text', text: '{"projectId":"p2"}' }] })
+    expect(sourceJsonSlices(`[\n${RAW},\n${SECOND}\n]`)).toEqual([RAW, SECOND])
+  })
+  it('书源合集与单条导入上限为 100MB，不再使用 32MB 或 2MB', () => {
+    expect(MAX_SOURCE_IMPORT_BYTES).toBe(100 * 1024 * 1024)
+  })
+
+  it('Android 书源合集走 file.importSources，不经桥接回传全文、不逐条 save_source', async () => {
+
+    const { wrapper, bridge, store } = await mountPage({
+      list_sources: summaries(LIST.items),
+      'file.importSources': async () => ({ name: 'sources.json', total: 2, saved: 2, failed: 0, failures: [] }),
     })
     await wrapper.findAll('button').find((b) => b.text() === '导入').trigger('click')
     await flushPromises()
-    const saved = bridge.calls.filter(([m]) => m === 'save_source').map(([,p]) => p.source)
-    expect(saved).toEqual([RAW, SECOND])
+    expect(bridge.calls.filter(([m]) => m === 'file.importSources')).toHaveLength(1)
+    expect(bridge.calls.filter(([m]) => m === 'file.import' || m === 'save_source')).toHaveLength(0)
+    expect(store.state.toast.text).toContain('已导入 2 条书源')
+  })
+  it('Android 导入部分失败时保留成功计数并列出失败原因', async () => {
+    const { wrapper, bridge } = await mountPage({
+      list_sources: summaries(LIST.items),
+      'file.importSources': async () => ({
+        name: 'sources.json', total: 3, saved: 2, failed: 1,
+        failures: ['坏源：书源验证未通过'],
+      }),
+    })
+    await wrapper.findAll('button').find((b) => b.text() === '导入').trigger('click')
+    await flushPromises()
+    expect(bridge.calls.filter(([m]) => m === 'save_source')).toHaveLength(0)
+    expect(wrapper.text()).toContain('导入 2 条成功，1 条失败')
+    expect(wrapper.text()).toContain('坏源：书源验证未通过')
   })
   it('列表来自 list_sources，点开用 get_source 读取原文', async () => {
     const { wrapper, bridge } = await mountPage({
-      'list_sources': async () => ({ content: [{ type: 'text', text: JSON.stringify(LIST) }] }),
+      list_sources: summaries(LIST.items),
       'get_source': async () => ({ content: [{ type: 'text', text: RAW }] })
     })
     expect(wrapper.text()).toContain('测试源')
@@ -476,7 +542,7 @@ describe('SourcesPage', () => {
 
   it('保存提交用户原文，保存后 get_source 回读', async () => {
     const { wrapper, bridge } = await mountPage({
-      'list_sources': async () => ({ content: [{ type: 'text', text: JSON.stringify(LIST) }] }),
+      list_sources: summaries(LIST.items),
       'get_source': async () => ({ content: [{ type: 'text', text: RAW }] }),
       'save_source': async () => ({ content: [{ type: 'text', text: '{"projectId":"p1"}' }] })
     })
@@ -496,7 +562,7 @@ describe('SourcesPage', () => {
 
   it('冲突回执已保存新版本，按回执 projectId 回读而不再次保存', async () => {
     const { wrapper, bridge } = await mountPage({
-      'list_sources': async () => ({ content: [{ type: 'text', text: JSON.stringify(LIST) }] }),
+      list_sources: summaries(LIST.items),
       'get_source': async () => ({ content: [{ type: 'text', text: RAW }] }),
       'save_source': async () => ({
         content: [{ type: 'text', text: '{"conflict":true,"projectId":"p2","message":"同 URL 不同内容"}' }]
@@ -517,7 +583,7 @@ describe('SourcesPage', () => {
   it('回读新版本而不是仍读取编辑前的旧 projectId', async () => {
     const NEW_RAW = RAW.replace('测试源', '更新的源')
     const { wrapper, bridge } = await mountPage({
-      list_sources: async () => ({ content: [{ type: 'text', text: JSON.stringify(LIST) }] }),
+      list_sources: summaries(LIST.items),
       get_source: async ({ key }) => ({ content: [{ type: 'text', text: key === 'p2' ? NEW_RAW : RAW }] }),
       save_source: async () => ({ content: [{ type: 'text', text: '{"projectId":"p2","action":"new_version"}' }] })
     })
@@ -532,7 +598,7 @@ describe('SourcesPage', () => {
 
   it('确认放弃后切换书源，不重复弹出确认', async () => {
     const { wrapper, store, bridge } = await mountPage({
-      list_sources: async () => ({ content: [{ type: 'text', text: JSON.stringify(LIST) }] }),
+      list_sources: summaries(LIST.items),
       get_source: async () => ({ content: [{ type: 'text', text: RAW }] })
     })
     await wrapper.find('.source-row').trigger('click')
@@ -549,7 +615,7 @@ describe('SourcesPage', () => {
 
   it('JSON 非法时本地报错，不调用 save_source', async () => {
     const { wrapper, bridge } = await mountPage({
-      'list_sources': async () => ({ content: [{ type: 'text', text: JSON.stringify(LIST) }] }),
+      list_sources: summaries(LIST.items),
       'get_source': async () => ({ content: [{ type: 'text', text: RAW }] })
     })
     await wrapper.find('.source-row').trigger('click')
@@ -567,5 +633,39 @@ describe('SourcesPage', () => {
     })
     expect(wrapper.text()).toContain('数据库不可用')
     expect(wrapper.findAll('.source-row')).toHaveLength(0)
+  })
+  it('首屏只请求一页分组，不循环拉全库', async () => {
+    const rows = siteRows(45)
+    const { wrapper, bridge } = await mountPage({ list_sources: summaries(rows) })
+    const listCalls = bridge.calls.filter(([m]) => m === 'list_sources')
+    expect(listCalls).toHaveLength(1)
+    expect(listCalls[0][1]).toMatchObject({ groupByDomain: true, limit: 20, offset: 0, groupItemLimit: 20 })
+    expect(wrapper.findAll('.source-row')).toHaveLength(20)
+    expect(wrapper.text()).toContain('45 个站点')
+    expect(wrapper.text()).toContain('45 条记录')
+  })
+  it('分组跨页不丢失、不重复，翻页再请求下一组页', async () => {
+    const rows = siteRows(25)
+    const { wrapper, bridge } = await mountPage({ list_sources: summaries(rows) })
+    const first = wrapper.findAll('.source-entry').map((row) => row.attributes('data-project-id'))
+    expect(first).toHaveLength(20)
+    await button(wrapper, '下一页').trigger('click'); await flushPromises()
+    const second = wrapper.findAll('.source-entry').map((row) => row.attributes('data-project-id'))
+    expect(second).toHaveLength(5)
+    expect(new Set([...first, ...second]).size).toBe(25)
+    expect(first.some((id) => second.includes(id))).toBe(false)
+    const listCalls = bridge.calls.filter(([m]) => m === 'list_sources')
+    expect(listCalls).toHaveLength(2)
+    expect(listCalls[1][1]).toMatchObject({ groupByDomain: true, limit: 20, offset: 20 })
+  })
+  it('搜索把 query 交给服务端分组接口，不先拉全库再过滤', async () => {
+    const rows = [...siteRows(30), { ...LIST.items[0], projectId: 'hit', bookSourceName: '特殊书源', bookSourceUrl: 'https://unique.example' }]
+    const { wrapper, bridge } = await mountPage({ list_sources: summaries(rows) })
+    await wrapper.find('input[type="search"]').setValue('特殊书源')
+    await wrapper.find('input[type="search"]').trigger('keyup.enter'); await flushPromises()
+    const last = bridge.calls.filter(([m]) => m === 'list_sources').at(-1)[1]
+    expect(last).toMatchObject({ groupByDomain: true, query: '特殊书源', offset: 0, limit: 20 })
+    expect(wrapper.findAll('.source-row')).toHaveLength(1)
+    expect(wrapper.text()).toContain('特殊书源')
   })
 })

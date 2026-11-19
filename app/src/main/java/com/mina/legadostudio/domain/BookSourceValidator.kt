@@ -111,7 +111,11 @@ class BookSourceValidator {
 
         val ruleSearch = objectOrNull(obj, "ruleSearch")
         if (!searchUrl.isNullOrBlank()) {
-            if (jsSegments(searchUrl).none { "key" in RuleJsInspection.unresolvedReads(it, setOf("key")) }) {
+            val searchSegments = jsSegments(searchUrl)
+            val searchOverBudget = searchSegments.filter { RuleJsInspection.exceedsAstBudget(it) }
+            if (searchOverBudget.isNotEmpty()) {
+                searchOverBudget.forEach { warnings += Issue("searchUrl", RuleJsInspection.astBudgetMessage("searchUrl", it.length)) }
+            } else if (searchSegments.none { "key" in RuleJsInspection.unresolvedReads(it, setOf("key")) }) {
                 warnings += Issue("searchUrl", "未静态识别到搜索关键词 key 的引用；请在阅读端用站内真实书名检查实际请求，不因该提示自动改写动态搜索规则")
             }
             if (ruleSearch == null || text(ruleSearch, "bookList").isNullOrBlank()) {
@@ -151,10 +155,15 @@ class BookSourceValidator {
         ruleSearch?.let { text(it, "checkKeyWord") }?.trim()?.takeIf { it.length == 1 }?.let {
             warnings += Issue("ruleSearch.checkKeyWord", "校验关键词「$it」是单字，站点常拒绝或返回空结果；建议改为站内真实存在的书名（≥2 字）")
         }
-        bareUrlWarnings(obj, warnings)
-        // jsLib 装载阶段与规则 JS 不同：阅读旧分支顶层可能没有 source/cookie/cache，
-        // java.webView 可能是 object 不是函数；沙箱却可能跑通。只 warning，不改写、不拦保存。
-        text(obj, "jsLib")?.let { jsLibPortabilityWarnings(it, warnings) }
+        try {
+            bareUrlWarnings(obj, warnings)
+            // jsLib 装载阶段与规则 JS 不同：阅读旧分支顶层可能没有 source/cookie/cache，
+            // java.webView 可能是 object 不是函数；沙箱却可能跑通。只 warning，不改写、不拦保存。
+            text(obj, "jsLib")?.let { jsLibPortabilityWarnings(it, warnings) }
+        } catch (error: NullPointerException) {
+            // HtmlUnit AST 遍历空节点不应阻断保存；其它字段校验（URL/必填规则）仍然生效。
+            warnings += Issue("$", "规则 JS 静态检查遇到不完整语法树，已跳过该检查；未改写规则")
+        }
         return Report(issues, warnings)
     }
 
@@ -173,6 +182,11 @@ class BookSourceValidator {
                 if (path == "loginCheckJs" || path == "jsLib" && !rule.trim().startsWith("http", ignoreCase = true)) listOf(rule)
                 else emptyList()
             }
+            val overBudget = segments.filter { RuleJsInspection.exceedsAstBudget(it) }
+            if (overBudget.isNotEmpty()) {
+                overBudget.forEach { warnings += Issue(path, RuleJsInspection.astBudgetMessage(path, it.length)) }
+                continue
+            }
             val names = segments.flatMap { RuleJsInspection.unresolvedReads(it, setOf("url", "isFromBookInfo")) }.toSet()
             if ("url" in names) {
                 warnings += Issue(path, "规则 JS 疑似引用未声明的 url；它不是阅读规则的通用内置变量，取当前页地址通常使用 baseUrl。若未由 jsLib 或前序脚本定义，沙箱与阅读端均可能报 ReferenceError；请在目标阅读端核对，不自动改写规则")
@@ -187,6 +201,10 @@ class BookSourceValidator {
         val script = jsLib.trim()
         if (script.isEmpty()) return
         if (script.startsWith("http://", ignoreCase = true) || script.startsWith("https://", ignoreCase = true)) return
+        if (RuleJsInspection.exceedsAstBudget(script)) {
+            warnings += Issue("jsLib", RuleJsInspection.astBudgetMessage("jsLib", script.length))
+            return
+        }
         val environment = CompilerEnvirons().apply { languageVersion = Context.VERSION_ES6 }
         val root = runCatching { Parser(environment).parse(script, "jsLib", 1) }.getOrNull() ?: return
         val identifiers = setOf("source", "java", "cookie", "cache")
@@ -194,11 +212,13 @@ class BookSourceValidator {
         val bindings = mutableListOf<Name>()
         val names = mutableListOf<Name>()
         val webViewCalls = mutableListOf<FunctionCall>()
-        root.visit { node ->
+        RuleJsInspection.visitAst(root) { node ->
             if (node is Assignment && node.operator == Token.ASSIGN && node.left is Name) assignments += node
-            if (node is VariableInitializer) node.target.visit { target ->
-                if (target is Name && target.identifier in identifiers) bindings += target
-                true
+            if (node is VariableInitializer) {
+                RuleJsInspection.visitAst(node.target) { target ->
+                    if (target is Name && target.identifier in identifiers) bindings += target
+                    true
+                }
             }
             if (node is CatchClause) (node.varName as? Name)?.let { binding ->
                 if (binding.identifier in identifiers) bindings += binding

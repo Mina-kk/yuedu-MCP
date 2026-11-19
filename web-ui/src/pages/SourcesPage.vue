@@ -6,9 +6,9 @@ import EmptyState from '../components/EmptyState.vue'
 import SourceManagement from '../components/sourceManagement.vue'
 import { callToolParsed, formatTime, prettyJson, redactForDisplay } from '../lib/tools.js'
 import { core } from '../lib/core.js'
-import { importText, sourceJsonSlices } from '../lib/files.js'
+import { importSources, sourceJsonSlices } from '../lib/files.js'
 import { deliverSources } from '../lib/source-delivery.js'
-import { groupSources, validateSourcePage, readSourceListResult } from '../lib/source-groups.js'
+import { validateSourceGroupPage, validateSourceDomainPage, readSourceListResult, listCountsFromPayload, listErrorMessage } from '../lib/source-groups.js'
 import ReaderImportDialog from '../components/ReaderImportDialog.vue'
 import { useReaderImport } from '../lib/use-reader-import.js'
 
@@ -25,19 +25,16 @@ const PAGE = 20
 const query = ref('')
 const offset = ref(0)
 const latestOnly = ref(false)
-const items = ref([])
+const groups = ref([])
+const groupTotal = ref(0)
 const total = ref(null)
-const groups = computed(() => groupSources(items.value))
-const visibleGroups = computed(() => groups.value.slice(offset.value, offset.value + PAGE))
+const visibleGroups = computed(() => groups.value)
 const groupLimits = ref(new Map())
 const groupRows = (group) => group.items.slice(0, groupLimits.value.get(group.domain) || 1)
 const visibleRows = computed(() => visibleGroups.value.flatMap(groupRows))
-const hasMore = computed(() => offset.value + PAGE < groups.value.length)
+const hasMore = computed(() => offset.value + PAGE < groupTotal.value)
 function toggleGroup(group) {
   groupLimits.value.set(group.domain, groupLimits.value.get(group.domain) ? 0 : PAGE)
-}
-function moreGroup(group) {
-  groupLimits.value.set(group.domain, (groupLimits.value.get(group.domain) || PAGE) + PAGE)
 }
 let loadRevision = 0
 let disposed = false
@@ -107,50 +104,91 @@ onMounted(() => {
   load()
 })
 
+function listFilter() {
+  return { query: query.value.trim() || undefined, latestOnly: latestOnly.value || undefined }
+}
+
 async function load(keepOffset = false) {
   if (disposed) return
   const revision = ++loadRevision
-  const filter = { query: query.value.trim() || undefined, latestOnly: latestOnly.value || undefined }
+  const groupOffset = keepOffset ? offset.value : 0
   loading.value = true
   listError.value = ''
   try {
-    const rows = []
-    const seen = new Set()
-    let expectedTotal = null
-    let readOffset = 0
-    while (true) {
-      const parsed = await callToolParsed(props.store, 'list_sources', { limit: PAGE, offset: readOffset, ...filter })
-      if (revision !== loadRevision || disposed) return
-      if (parsed.threw) throw new Error(parsed.threw)
-      if (parsed.isError) throw new Error(parsed.text || 'list_sources 返回错误')
-      const data = await readSourceListResult(parsed, (args) => callToolParsed(props.store, 'read_result', args), () => revision === loadRevision && !disposed)
-      if (revision !== loadRevision || disposed) return
-      const page = validateSourcePage(data, { total: expectedTotal, offset: readOffset, seen, limit: PAGE })
-      for (const row of page.items) { seen.add(row.projectId); rows.push(row) }
-      expectedTotal = page.total
-      readOffset = page.nextOffset
-      if (!page.hasMore) break
+    const parsed = await callToolParsed(props.store, 'list_sources', {
+      groupByDomain: true,
+      limit: PAGE,
+      offset: groupOffset,
+      groupItemLimit: PAGE,
+      ...listFilter(),
+    })
+    if (revision !== loadRevision || disposed) return
+    if (parsed.threw) throw new Error(parsed.threw)
+    if (parsed.isError) {
+      const counts = listCountsFromPayload(parsed.data)
+      if (counts) {
+        if (counts.groupTotal != null) groupTotal.value = counts.groupTotal
+        if (counts.sourceTotal != null) total.value = counts.sourceTotal
+      }
+      throw new Error(listErrorMessage(parsed.data, parsed.text) || 'list_sources 返回错误')
     }
-    if (rows.length !== expectedTotal) throw new Error('书源列表总数与完整读取数量不一致')
-    items.value = rows
-    total.value = expectedTotal
-    offset.value = keepOffset ? Math.min(offset.value, Math.max(0, Math.ceil(groups.value.length / PAGE) - 1) * PAGE) : 0
+    const data = await readSourceListResult(parsed, (args) => callToolParsed(props.store, 'read_result', args), () => revision === loadRevision && !disposed)
+    if (revision !== loadRevision || disposed) return
+    const page = validateSourceGroupPage(data, { offset: groupOffset, limit: PAGE })
+    groups.value = page.groups
+    groupTotal.value = page.groupTotal
+    total.value = page.sourceTotal
+    offset.value = groupOffset
+    const allowed = new Set(page.groups.map((group) => group.domain))
+    const nextLimits = new Map()
+    for (const [domain, limit] of groupLimits.value) {
+      if (allowed.has(domain) && limit) nextLimits.set(domain, limit)
+    }
+    groupLimits.value = nextLimits
   } catch (error) {
     if (revision !== loadRevision || disposed) return
-    items.value = []
-    total.value = null
     listError.value = (error && error.message) || '书源列表读取失败'
+    // 保留已显示的分组与计数：解析失败不代表书源已丢失，也不能把界面清成「0 个站点」。
   } finally {
     if (revision === loadRevision && !disposed) loading.value = false
   }
 }
 
-function nextPage() {
-  if (hasMore.value && !loading.value) offset.value += PAGE
+async function nextPage() {
+  if (hasMore.value && !loading.value) {
+    offset.value += PAGE
+    await load(true)
+  }
 }
 
-function prevPage() {
-  if (!loading.value) offset.value = Math.max(0, offset.value - PAGE)
+async function prevPage() {
+  if (!loading.value && offset.value > 0) {
+    offset.value = Math.max(0, offset.value - PAGE)
+    await load(true)
+  }
+}
+
+async function moreGroup(group) {
+  if (loading.value) return
+  const have = group.items.length
+  if (have < group.total) {
+    const parsed = await callToolParsed(props.store, 'list_sources', {
+      groupByDomain: true,
+      domain: group.domain,
+      limit: PAGE,
+      offset: have,
+      ...listFilter(),
+    })
+    if (parsed.threw) throw new Error(parsed.threw)
+    if (parsed.isError) throw new Error(parsed.text || 'list_sources 返回错误')
+    const data = await readSourceListResult(parsed, (args) => callToolParsed(props.store, 'read_result', args), () => !disposed)
+    if (disposed) return
+    const page = validateSourceDomainPage(data, { domain: group.domain, offset: have, limit: PAGE })
+    const known = new Set(group.items.map((row) => row.projectId))
+    const added = page.items.filter((row) => !known.has(row.projectId))
+    groups.value = groups.value.map((item) => item.domain === group.domain ? { ...item, items: [...item.items, ...added], total: page.total } : item)
+  }
+  groupLimits.value.set(group.domain, (groupLimits.value.get(group.domain) || PAGE) + PAGE)
 }
 
 async function open(row) {
@@ -315,24 +353,39 @@ async function afterSave(savedSource, receipt) {
   draft.value = parsed.raw
   props.store.markPageDirty(false)
   props.store.toast('已保存并回读')
-  load(true)
+  await load(false)
 }
 
+function formatImportFailures(okCount, failures) {
+  const preview = failures.slice(0, 20)
+  const extra = failures.length > preview.length ? `\n…另有 ${failures.length - preview.length} 条失败未全部列出` : ''
+  return `导入 ${okCount} 条成功，${failures.length} 条失败：\n${preview.join('\n')}${extra}`
+}
 
 async function doImport() {
   if (deleteBusy.value) return
   importError.value = ''
   let picked
   try {
-    picked = await importText(props.store)
+    picked = await importSources(props.store)
   } catch (error) {
     importError.value = (error && error.message) || '导入失败'
     return
   }
   if (!picked || picked.cancelled) return
+  if (picked.native) {
+    const failures = Array.isArray(picked.failures) ? picked.failures : []
+    if (picked.failed > 0) {
+      importError.value = formatImportFailures(picked.saved || 0, failures)
+    } else {
+      props.store.toast(`已导入 ${picked.saved || 0} 条书源`)
+    }
+    load()
+    return
+  }
   try {
     const text = picked.text.trim()
-    // 支持单个书源对象或书源数组；数组逐条保存，任一失败即停止并如实报告。
+    // 支持单个书源对象或书源数组；逐条保存，失败逐条记录，不因单条失败丢弃已成功条目。
     const list = sourceJsonSlices(text)
     let okCount = 0
     const failures = []
@@ -342,7 +395,7 @@ async function doImport() {
       else okCount += 1
     }
     if (failures.length) {
-      importError.value = `导入 ${okCount} 条成功，${failures.length} 条失败：\n${failures.join('\n')}`
+      importError.value = formatImportFailures(okCount, failures)
     } else {
       props.store.toast(`已导入 ${okCount} 条书源`)
     }
@@ -382,47 +435,31 @@ async function deleteSources(ids) {
   const receipt = await callToolParsed(props.store, 'delete_projects', { ids })
   const match = /^已删除 (\d+) 个项目$/.exec(receipt.text)
   try {
-    // 无过滤、无版本折叠地遍历摘要，不能把当前页未出现当成已删除。
-    const remaining = new Set()
-    let readOffset = 0
-    let expectedTotal = null
-    while (true) {
-      const r = await callToolParsed(props.store, 'list_sources', { limit: PAGE, offset: readOffset, latestOnly: false })
-      r.data = await readSourceListResult(r, (args) => callToolParsed(props.store, 'read_result', args), () => !disposed)
-      if (disposed) return
-      if (r.threw || r.isError || !Array.isArray(r.data?.items) || typeof r.data.hasMore !== 'boolean') {
-        throw new Error(r.threw || r.text || '列表回读格式错误')
-      }
-      if (!Number.isInteger(r.data.total) || r.data.total < 0 || (expectedTotal !== null && expectedTotal !== r.data.total)) {
-        throw new Error('列表总数无效或回读期间发生变化，请刷新后核对')
-      }
-      expectedTotal = r.data.total
-      for (const row of r.data.items) {
-        if (typeof row.projectId !== 'string' || !row.projectId || remaining.has(row.projectId)) {
-          throw new Error('列表分页重复或项目 ID 无效，无法确认删除')
-        }
-        remaining.add(row.projectId)
-      }
-      if (!r.data.hasMore) {
-        if (remaining.size !== expectedTotal) throw new Error('列表回读总数不一致，无法确认删除')
-        break
-      }
-      if (remaining.size >= expectedTotal) throw new Error('列表分页与总数不一致')
-      if (!r.data.items.length) throw new Error('列表分页未前进')
-      readOffset += r.data.items.length
+    if (receipt.threw || receipt.isError) {
+      throw new Error(`${receipt.threw || receipt.text || '删除结果无法确认'}；请求 ${ids.length} 条。未确认条目保留选择。`)
     }
-    const absent = ids.filter((id) => !remaining.has(id))
-    selectedIds.value = selectedIds.value.filter((id) => !absent.includes(id))
-    if (absent.includes(editing.value?.projectId)) { editing.value = null; draft.value = ''; original.value = ''; props.store.markPageDirty(false) }
+    // 按 ID 回读确认删除，不整库拉摘要：get_source 命中则仍存在。
+    const stillThere = []
+    const absent = []
+    for (const id of ids) {
+      const r = await callToolParsed(props.store, 'get_source', { key: id })
+      if (disposed) return
+      if (r.threw) throw new Error(r.threw)
+      if (r.isError) absent.push(id)
+      else stillThere.push(id)
+    }
+    if (match && absent.length) selectedIds.value = selectedIds.value.filter((id) => !absent.includes(id))
+    if (!match || Number(match[1]) !== ids.length || stillThere.length || absent.length !== ids.length) {
+      throw new Error(`${receipt.text || '删除结果无法确认'}；请求 ${ids.length} 条，回读已不存在 ${absent.length} 条，仍存在 ${stillThere.length} 条。未确认条目保留选择。`)
+    }
+    selectedIds.value = selectedIds.value.filter((id) => !ids.includes(id))
+    if (ids.includes(editing.value?.projectId)) { editing.value = null; draft.value = ''; original.value = ''; props.store.markPageDirty(false) }
     await load(true)
-    while (!listError.value && !items.value.length && offset.value > 0) {
+    while (!listError.value && !groups.value.length && offset.value > 0) {
       offset.value = Math.max(0, offset.value - PAGE)
       await load(true)
     }
     if (listError.value) throw new Error(`列表刷新失败：${listError.value}`)
-    if (receipt.threw || receipt.isError || !match || Number(match[1]) !== ids.length || ids.some((id) => remaining.has(id))) {
-      throw new Error(`${receipt.threw || receipt.text || '删除结果无法确认'}；请求 ${ids.length} 条，回读已不存在 ${absent.length} 条，仍存在 ${ids.length - absent.length} 条。未确认条目保留选择。`)
-    }
     props.store.toast(`已删除 ${ids.length} 条书源并回读确认`)
   } catch (error) {
     deleteError.value = `删除未完全确认：${error.message}`
@@ -486,7 +523,8 @@ const diffText = computed(() => (readbackDiff.value ? prettyJson(readbackDiff.va
       <div class="section-head">
         <h3 class="section-title">书源</h3>
         <span class="section-sub">
-          {{ groups.length }} 个站点 · {{ total ?? 0 }} 条记录
+          <template v-if="listError && !groups.length && total == null">站点数量未知（列表读取失败，书源库未必为空）</template>
+          <template v-else>{{ groupTotal }} 个站点 · {{ total ?? 0 }} 条记录</template>
         </span>
       </div>
       <div class="source-search">
@@ -538,7 +576,7 @@ const diffText = computed(() => (readbackDiff.value ? prettyJson(readbackDiff.va
       <p v-if="listError" data-list-error class="code-block err" role="alert">{{ listError }}</p>
       <EmptyState v-if="loading" title="正在读取书源" text="来自宿主项目库" :busy="true" />
       <EmptyState
-        v-else-if="!items.length && !listError"
+        v-else-if="!groups.length && !listError"
         title="没有书源"
         text="项目库里还没有书源，可以导入或先用 MCP 工具创建"
         icon="book"

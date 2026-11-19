@@ -404,7 +404,7 @@ class RhinoEvaluator(
             "java.*：log(msg) logType(obj) toast(msg) longToast(msg)；ajax(url) ajaxAll(urls) connect(url[,header][,methodOrTimeout][,body][,charset]) " +
             "get(url[,headers][,timeout毫秒]) post(url,body[,headers][,timeout毫秒]) head(url[,headers][,timeout毫秒]) webView(url|html,url,js) startBrowserAwait(url,title?,refetch?) fetchFont(url) " +
             "decodeWoff2(data) queryTTF(data) replaceFont(text,errFont,correctFont[,filter])；" +
-            "setContent(html) getString(rule,content?) getStringList(rule,content?) put(key,value) get(key或url[,headers])；" +
+            "setContent(html) getString(rule,content?) getStringList(rule,content?) getElement(rule) getElements(rule) put(key,value) get(key或url[,headers])；" +
             "encodeURI(str,charset?) base64Encode(str) base64Decode(str,charset?) base64DecodeToByteArray(str) " +
             "md5Encode(str) md5Encode16(str) sha1Encode(str) sha256Encode(str) digestHex(str,算法) digestBase64Str(str,算法) HMacHex(str,算法,key) HMacBase64(str,算法,key) " +
             "hexEncodeToString(str) hexDecodeToString(str) hexDecodeToByteArray(str) strToBytes(str,charset?) bytesToStr(bytes,charset?) " +
@@ -424,7 +424,7 @@ class RhinoEvaluator(
             "内置变量：java result(上一步结果) src(同 result) baseUrl cookie cache source book chapter。\\n" +
             "java.getVerificationCode(url)：拉验真图片→手机验证中心 image_code 会话等输入（最长120s）；取消/超时返回空串，拉图失败抛错。\n" +
             "官方有但沙箱为桩实现（能调用、返回空值并记日志提示，真机行为不同）：java.upLoginData(data?)\n" +
-            "官方有但沙箱未实现（写了必报错）：java.getElement/getElements java.importScript java.cacheFile java.toNumChapter java.t2s/s2t " +
+            "官方有但沙箱未实现（写了必报错）：java.importScript java.cacheFile java.toNumChapter java.t2s/s2t " +
             "java.androidId java.openUrl java.searchBook java.startBrowser java.getReadBookConfig/getThemeConfig " +
             "java.downloadFile/readTxtFile 等文件读写 java.getZip*/getRar*/get7z* java.createAsymmetricCrypto/createSign；" +
             "java.lang.* 仅注入 Thread.sleep，其它标准库类经 Packages.* 调用（如 new Packages.java.lang.String(b,\"UTF-8\")）；部分阅读分支没有 java.lang（jl=undefined），跨分支书源睡眠写 Packages.java.lang.Thread.sleep(ms)。\n" +
@@ -1001,15 +1001,23 @@ class StudioSymmetricCrypto(
         transformation.uppercase().contains("/OFB/") ||
         transformation.uppercase().contains("/CTR/")
 
+    private fun isGcm(): Boolean = transformation.uppercase().contains("/GCM/")
+
     private fun newCipher(mode: Int): javax.crypto.Cipher {
         val cipher = runCatching { javax.crypto.Cipher.getInstance(transformation) }
             .getOrElse { javax.crypto.Cipher.getInstance(transformation.replace(Regex("(?i)pkcs7padding"), "PKCS5Padding")) }
         val keySpec = javax.crypto.spec.SecretKeySpec(keyBytes, algorithm())
-        if (needsIv()) {
-            val vector = ivBytes ?: error("$transformation 需要 iv 参数")
-            cipher.init(mode, keySpec, javax.crypto.spec.IvParameterSpec(vector))
-        } else {
-            cipher.init(mode, keySpec)
+        when {
+            isGcm() -> {
+                val vector = ivBytes ?: error("$transformation 需要 iv 参数")
+                // 与阅读端一致：GCM 必须用 GCMParameterSpec，不能走无参 init 或普通 IvParameterSpec。
+                cipher.init(mode, keySpec, javax.crypto.spec.GCMParameterSpec(128, vector))
+            }
+            needsIv() -> {
+                val vector = ivBytes ?: error("$transformation 需要 iv 参数")
+                cipher.init(mode, keySpec, javax.crypto.spec.IvParameterSpec(vector))
+            }
+            else -> cipher.init(mode, keySpec)
         }
         return cipher
     }

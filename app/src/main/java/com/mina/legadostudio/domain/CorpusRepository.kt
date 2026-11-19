@@ -41,25 +41,30 @@ class CorpusIndex(
     indexJson: String,
     private val shardReader: suspend (fid: String) -> String?,
 ) {
-    private val records: List<CorpusMatch>
+    private data class IndexedRecord(
+        val rec: CorpusMatch,
+        val domainLower: String,
+        val nameLower: String,
+    )
+
+    private val records: List<IndexedRecord>
     private val families: Map<String, CorpusFamilyMeta>
 
     init {
         val root = JsonParser.parseString(indexJson).asJsonObject
         val recArray = root.getAsJsonArray("rec")
-        val recList = ArrayList<CorpusMatch>(recArray.size())
+        val recList = ArrayList<IndexedRecord>(recArray.size())
         for (elem in recArray) {
             val obj = elem.asJsonObject
-            recList.add(
-                CorpusMatch(
-                    i = obj.get("i")?.asInt ?: 0,
-                    domain = obj.get("d")?.asString.orEmpty(),
-                    name = obj.get("n")?.asString.orEmpty(),
-                    type = obj.get("t")?.asInt ?: 0,
-                    family = obj.get("f")?.asString.orEmpty(),
-                    flags = obj.get("g")?.asInt ?: 0,
-                )
+            val rec = CorpusMatch(
+                i = obj.get("i")?.asInt ?: 0,
+                domain = obj.get("d")?.asString.orEmpty(),
+                name = obj.get("n")?.asString.orEmpty(),
+                type = obj.get("t")?.asInt ?: 0,
+                family = obj.get("f")?.asString.orEmpty(),
+                flags = obj.get("g")?.asInt ?: 0,
             )
+            recList.add(IndexedRecord(rec, rec.domain.lowercase(), rec.name.lowercase()))
         }
         records = recList
 
@@ -134,15 +139,15 @@ class CorpusIndex(
         val domainContains = mutableListOf<CorpusMatch>()
         val nameContains = mutableListOf<CorpusMatch>()
 
-        for (rec in records) {
-            val d = rec.domain.lowercase()
-            val n = rec.name.lowercase()
+        for (row in records) {
+            val d = row.domainLower
+            val n = row.nameLower
 
             when {
-                d == cleanQuery -> exactMatches.add(rec)
-                d.endsWith(".$cleanQuery") || (cleanQuery.contains('.') && d.endsWith(cleanQuery)) -> suffixMatches.add(rec)
-                d.contains(cleanQuery) -> domainContains.add(rec)
-                n.contains(cleanQuery) -> nameContains.add(rec)
+                d == cleanQuery -> exactMatches.add(row.rec)
+                d.endsWith(".$cleanQuery") || (cleanQuery.contains('.') && d.endsWith(cleanQuery)) -> suffixMatches.add(row.rec)
+                d.contains(cleanQuery) -> domainContains.add(row.rec)
+                n.contains(cleanQuery) -> nameContains.add(row.rec)
             }
         }
 
@@ -181,10 +186,10 @@ class CorpusIndex(
      * 位置命中必须校验全局序号一致：rec 数组一旦被过滤或重排，位置不再等价于 i，错位时回退按序号查找。
      */
     fun sourceFamily(i: Int): String? {
-        if (i in records.indices && records[i].i == i) {
-            return records[i].family
+        if (i in records.indices && records[i].rec.i == i) {
+            return records[i].rec.family
         }
-        return records.firstOrNull { it.i == i }?.family
+        return records.firstOrNull { it.rec.i == i }?.rec?.family
     }
 
     /**

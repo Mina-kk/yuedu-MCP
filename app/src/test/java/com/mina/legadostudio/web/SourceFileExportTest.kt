@@ -13,6 +13,8 @@ class SourceFileExportTest {
         override suspend fun exportFile(file: File, name: String, mime: String) = save(file, name, mime)
         override suspend fun export(request: SafRequest.Export): Unit = error("Generic text SAF must not be called")
         override suspend fun import(): SafImportResult = error("Not an import")
+        override suspend fun importLimited(maxBytes: Int): SafImportResult = error("Not an import")
+        override suspend fun importSourcesFile(maxBytes: Int, directory: File): SafImportFile = error("Not an import")
     }
     private fun request(text: String, name: String = "book-sources.json") = JsonObject().apply {
         addProperty("name", name); addProperty("text", text); addProperty("mime", "application/json")

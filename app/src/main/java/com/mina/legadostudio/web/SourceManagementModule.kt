@@ -58,7 +58,12 @@ internal class SourceManagementModule(
         }
     }
     fun close() { scope.cancel(); snapshot = null }
-    private fun plan(rows: List<ProjectEntity>, excludes: Set<SourceFilterPolicy.Exclude>, collapse: Boolean): Pair<SourceFilterPolicy.Report, List<ProjectEntity>> {
+    private data class SourcePlan(
+        val filter: SourceFilterPolicy.Report,
+        val selected: List<ProjectEntity>,
+        val dedupe: SourceDedupeAnalyzer.DedupeReport,
+    )
+    private fun plan(rows: List<ProjectEntity>, excludes: Set<SourceFilterPolicy.Exclude>, collapse: Boolean): SourcePlan {
         val trusted = McpSourceTools.trustedCheckResults(rows.map { it.sourceJson }, System.currentTimeMillis())
         val filtered = SourceFilterPolicy.filter(rows.map { it.sourceJson }, trusted, excludes)
         val dedupe = SourceDedupeAnalyzer.analyze(rows)
@@ -66,7 +71,7 @@ internal class SourceManagementModule(
         val kept = filtered.kept.map { rows[it.index].id }.toSet() + conflicts
         val dropped = if (collapse) dedupe.clusters.filter { it.action == SourceDedupeAnalyzer.ACTION_EXPORT_ONE && it.memberIds.none { id -> id in conflicts } }
             .flatMap { it.memberIds.filter { id -> id != it.keepProjectId } }.toSet() else emptySet()
-        return filtered to rows.filter { it.id in kept && it.id !in dropped }
+        return SourcePlan(filtered, rows.filter { it.id in kept && it.id !in dropped }, dedupe)
     }
     private fun domain(row: ProjectEntity): String = SourceDedupeAnalyzer.identify(row.id, row.siteUrl, row.sourceJson).identity?.host?.takeIf { it.isNotBlank() } ?: "（无可识别域名）"
     private suspend fun analyze(p: JsonObject): JsonObject {
@@ -74,8 +79,10 @@ internal class SourceManagementModule(
         val excludes = SourceFilterPolicy.Exclude.values().filter { excludesObject.flag(it.arg) }.toSet()
         val collapse = p.flag("collapseIdentical")
         val rows = app.projects.list()
-        val (filter, selected) = plan(rows, excludes, collapse)
-        val report = SourceDedupeAnalyzer.analyze(rows)
+        val planned = plan(rows, excludes, collapse)
+        val filter = planned.filter
+        val selected = planned.selected
+        val report = planned.dedupe
         val conflicts = report.conflicts.flatMap { it.projectIds }.toSet()
         val keptIndices = filter.kept.map { it.index }.toSet() + rows.indices.filter { rows[it].id in conflicts }
         val base = McpSourceTools.filterPayload(filter)
@@ -94,7 +101,7 @@ internal class SourceManagementModule(
         require(p.str("token") == s.token) { "分析快照已失效" }
         require(System.currentTimeMillis() - s.created < 60_000) { "分析快照已过期，请重新分析" }
         require(app.projects.list().associateBy { it.id } == s.rows.associateBy { it.id }) { "书源库已变化，请重新分析" }
-        require(plan(s.rows, s.excludes, s.collapse).second.map { it.id } == s.selection) { "可信证据已变化或过期，请重新分析" }
+        require(plan(s.rows, s.excludes, s.collapse).selected.map { it.id } == s.selection) { "可信证据已变化或过期，请重新分析" }
         return s
     }
     private fun array(rows: List<String>): String {

@@ -71,7 +71,7 @@ describe('bridge: Android StudioBridge', () => {
   describe('系统交互超时', () => {
     const interactiveCalls = [
       ['skills.import', {}], ['skills.export', {}],
-      ['file.import', {}], ['file.export', {}],
+      ['file.import', {}], ['file.importSources', {}], ['file.export', {}],
       ['logs.export', {}], ['capture.browser.export', {}],
       ['sources.deliver', { action: 'save' }], ['notification.request', {}]
     ]

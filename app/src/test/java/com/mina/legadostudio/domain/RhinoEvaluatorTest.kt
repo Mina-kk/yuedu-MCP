@@ -73,6 +73,20 @@ class RhinoEvaluatorTest {
         assertEquals("hi", decrypted.value)
     }
 
+    /** AES/GCM 必须走 GCMParameterSpec(128, iv)：无参 init 或 IvParameterSpec 无法解密。 */
+    @Test fun symmetricCryptoAesGcmRoundTripsWithExplicitIv() {
+        val evaluator = RhinoEvaluator(HttpFetcher(), Gson())
+        val result = evaluator.evaluate(
+            """
+            var key = java.hexDecodeToByteArray('feffe9928665731c6d6a8f9467308308');
+            var iv = java.hexDecodeToByteArray('cafebabefacedbaddecaf888');
+            var c = java.createSymmetricCrypto('AES/GCM/NoPadding', key, iv);
+            c.decryptStr(c.encryptBase64('你好GCM'))
+            """.trimIndent()
+        )
+        assertEquals("你好GCM", result.value)
+    }
+
     /** String key/iv 按 UTF-8 取字节，与 strToBytes 同字节 → 等价；与 NIST 二进制 key 不同 → 结果不同。 */
     @Test fun symmetricCryptoKeyIvStringAndByteArrayFormsEquivalent() {
         val evaluator = RhinoEvaluator(HttpFetcher(), Gson())

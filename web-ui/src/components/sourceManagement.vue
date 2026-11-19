@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onBeforeUnmount } from 'vue'
+import { computed, ref, onBeforeUnmount } from 'vue'
 import { prettyJson } from '../lib/tools.js'
 import { deliverSources } from '../lib/source-delivery.js'
 import ReaderImportDialog from './ReaderImportDialog.vue'
@@ -9,6 +9,17 @@ const emit = defineEmits(['changed'])
 const exclude = ref({excludeLogin:false,excludeCaptcha:false,excludeFailed:false,excludeUnverified:false})
 const collapseIdentical = ref(false)
 const report = ref(null), error = ref(''), busy = ref(false), deleting = ref(null), confirmation = ref('')
+const openClusters = ref(false), openKept = ref(false), openGroups = ref(false)
+const groupVisible = ref(50)
+const idVisible = ref(new Map())
+const GROUP_PAGE = 50
+const ID_PAGE = 30
+const clustersJson = computed(() => report.value ? prettyJson({clusters: report.value.clusters, conflicts: report.value.conflicts}) : '')
+const keptJson = computed(() => report.value ? prettyJson({kept: report.value.kept, excluded: report.value.excluded}) : '')
+const visibleGroups = computed(() => (report.value?.groups || []).slice(0, groupVisible.value))
+const groupHasMore = computed(() => (report.value?.groups || []).length > groupVisible.value)
+function idsOf(group) { return (group.ids || []).slice(0, idVisible.value.get(group.domain) || ID_PAGE) }
+function moreIds(group) { idVisible.value.set(group.domain, (idVisible.value.get(group.domain) || ID_PAGE) + ID_PAGE); idVisible.value = new Map(idVisible.value) }
 const readerImport = useReaderImport(props.store)
 const { state: readerState, visible: readerVisible } = readerImport
 const check = ref(null)
@@ -19,7 +30,7 @@ async function perform(fn) {
  busy.value=true; error.value=''
  try { await fn() } catch(e) { error.value=e.message || '操作失败' } finally { busy.value=false }
 }
-function invalidate() { report.value=null; readerImport.cancel(); deleting.value=null }
+function invalidate() { report.value=null; readerImport.cancel(); deleting.value=null; openClusters.value=false; openKept.value=false; openGroups.value=false; groupVisible.value=GROUP_PAGE; idVisible.value=new Map() }
 function analyze() { return perform(async()=>{ invalidate(); report.value=await call('analyze',{exclude:{...exclude.value},collapseIdentical:collapseIdentical.value}) }) }
 function payload() { return props.source != null ? {source:props.source} : {token:report.value?.token} }
 function deliver(action) {
@@ -81,12 +92,16 @@ defineExpose({invalidate, handleBack})
   </template>
   <template v-if="report">
    <p class="hint">域名整组 / 全库删除将在数据库同一事务内核对完整快照；库有变化则整批拒绝。只删除明确确认的 ID，不扩大到新增书源。</p>
-   <details><summary>重复簇与冲突（冲突全部保留）</summary><pre class="code-block">{{prettyJson({clusters:report.clusters,conflicts:report.conflicts})}}</pre></details>
-   <details><summary>保留 / 排除原因与可信证据</summary><pre class="code-block">{{prettyJson({kept:report.kept,excluded:report.excluded})}}</pre></details>
-   <details><summary>按域名分组（全部版本）</summary>
-    <div v-for="group in report.groups" :key="group.domain" class="group"><strong>{{group.domain}} · {{group.ids.length}} 条</strong><button class="btn btn-ghost danger" :disabled="busy" @click="askDelete(group)">删除该域名整组</button>
-     <div v-for="id in group.ids" :key="id"><span>{{id}}</span><button class="btn btn-ghost" :disabled="busy || check?.state==='running'" @click="startCheck(id)">实时检测此源</button></div>
+   <details @toggle="openClusters = $event.target.open"><summary>重复簇与冲突（冲突全部保留）</summary><pre v-if="openClusters" class="code-block">{{clustersJson}}</pre></details>
+   <details @toggle="openKept = $event.target.open"><summary>保留 / 排除原因与可信证据</summary><pre v-if="openKept" class="code-block">{{keptJson}}</pre></details>
+   <details @toggle="openGroups = $event.target.open"><summary>按域名分组（全部版本）</summary>
+    <template v-if="openGroups">
+    <div v-for="group in visibleGroups" :key="group.domain" class="group"><strong>{{group.domain}} · {{group.ids.length}} 条</strong><button class="btn btn-ghost danger" :disabled="busy" @click="askDelete(group)">删除该域名整组</button>
+     <div v-for="id in idsOf(group)" :key="id"><span>{{id}}</span><button class="btn btn-ghost" :disabled="busy || check?.state==='running'" @click="startCheck(id)">实时检测此源</button></div>
+     <button v-if="group.ids.length > idsOf(group).length" class="btn btn-ghost btn-sm" type="button" @click="moreIds(group)">显示更多 ID（{{idsOf(group).length}}/{{group.ids.length}}）</button>
     </div>
+    <button v-if="groupHasMore" class="btn btn-ghost" type="button" @click="groupVisible += GROUP_PAGE">显示更多域名（{{visibleGroups.length}}/{{report.groups.length}}）</button>
+    </template>
    </details>
    <button class="btn btn-ghost danger" :disabled="busy" @click="askDelete(null)">清空本地全库</button>
   </template>

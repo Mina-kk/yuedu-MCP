@@ -1,7 +1,8 @@
 // 文件导入/导出：Android 走宿主 SAF（file.export / file.import），浏览器走下载与 <input type=file>。
-// 不接受任意路径；导入大小上限与宿主一致（2MB）。
+// 不接受任意路径。通用 file.import 仍受 2MB 桥接回传限制；书源合集与单条均走 file.importSources，上限 100MB。
 
 export const MAX_IMPORT_BYTES = 2 * 1024 * 1024
+export const MAX_SOURCE_IMPORT_BYTES = 100 * 1024 * 1024
 
 /** Validate JSON but submit exact object substrings, never JS-number reserialization. */
 export function sourceJsonSlices(input) {
@@ -65,12 +66,18 @@ export async function exportText(store, { name, text, mime = 'application/json' 
   return { saved: true, name: filename }
 }
 
+function importLimitMessage(maxBytes) {
+  if (maxBytes % (1024 * 1024) === 0) return `导入文件超过 ${maxBytes / (1024 * 1024)}MB 上限`
+  return `导入文件超过 ${Math.floor(maxBytes / 1024)}KB 上限`
+}
+
 /** 导入文本：Android 走宿主 SAF；浏览器用文件选择器。取消返回 {cancelled:true}。 */
-export async function importText(store, { accept = '.json,application/json' } = {}) {
+export async function importText(store, { accept = '.json,application/json', maxBytes = MAX_IMPORT_BYTES } = {}) {
   if (isAndroidRuntime(store)) {
     const result = await store.bridge.call('file.import', {})
     if (!result || result.cancelled || typeof result.text !== 'string') return { cancelled: true }
-    if (result.text.length > MAX_IMPORT_BYTES) throw new Error('导入文件超过 2MB 上限')
+    const bytes = new TextEncoder().encode(result.text).length
+    if (bytes > maxBytes || result.text.length > maxBytes) throw new Error(importLimitMessage(maxBytes))
     return { cancelled: false, name: result.name || '', text: result.text }
   }
   return new Promise((resolve, reject) => {
@@ -88,10 +95,10 @@ export async function importText(store, { accept = '.json,application/json' } = 
     input.addEventListener('change', () => {
       const file = input.files && input.files[0]
       if (!file) return done({ cancelled: true })
-      if (file.size > MAX_IMPORT_BYTES) {
+      if (file.size > maxBytes) {
         input.remove()
         settled = true
-        reject(new Error('导入文件超过 2MB 上限'))
+        reject(new Error(importLimitMessage(maxBytes)))
         return
       }
       const reader = new FileReader()
@@ -114,4 +121,23 @@ export async function importText(store, { accept = '.json,application/json' } = 
     document.body.appendChild(input)
     input.click()
   })
+}
+
+/** 导入书源合集。Android 由宿主读取并分批写入，避免把超过 2MB 的文件经桥接回传。 */
+export async function importSources(store, { accept = '.json,application/json' } = {}) {
+  if (isAndroidRuntime(store)) {
+    const result = await store.bridge.call('file.importSources', {})
+    if (!result || result.cancelled) return { cancelled: true }
+    if (result.error) throw new Error(String(result.error))
+    return {
+      cancelled: false,
+      native: true,
+      name: result.name || '',
+      total: Number(result.total) || 0,
+      saved: Number(result.saved) || 0,
+      failed: Number(result.failed) || 0,
+      failures: Array.isArray(result.failures) ? result.failures : [],
+    }
+  }
+  return importText(store, { accept, maxBytes: MAX_SOURCE_IMPORT_BYTES })
 }

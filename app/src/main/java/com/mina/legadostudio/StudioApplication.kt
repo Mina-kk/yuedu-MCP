@@ -38,6 +38,7 @@ class StudioApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.mina.legadostudio.data.db.StudioSqliteLimits.applyCursorWindowSize()
         crashLogs.install()
         wireOperationLogs()
         scope.launch {

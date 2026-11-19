@@ -144,7 +144,7 @@ java.getVerificationCode(imageUrl) // 单次受限 HTTP 拉真实图片（PNG/JP
 code()          // 注意是 code()，不是 status()
 statusCode()    // code() 的别名；推荐用官方 code()
 url()           // 重定向后的最终 URL（finalUrl），非请求 URL
-body()
+body()          // 方法，不是属性；返回 Java 字符串。取长度用 body().length() 或 String(body()).length，不要写 body().length
 headers()       // 响应头 Map（JS 里是 object），取单个头用下面的 header(name) 更稳
 header(name)    // 单头查询，大小写不敏感，如 res.header('set-cookie')
 bytes()         // 原始字节 ByteArray，GBK 等编码失真时用它重构
@@ -348,7 +348,7 @@ java.setContent(content: Any?, baseUrl: String? = null)
 ```
 
 **获取 Element/Element 列表：**
-> 官方 App 的 `AnalyzeRule` 有 `getElement/getElements`，但 **Studio 沙箱未实现，沙箱调试期调用会报错**。若只需在沙箱取证，可用 CSS 选择器 + `java.getString('div.x@text', html)` / `java.getStringList`；不要仅为沙箱而改写规则，原写法以目标阅读端实测为准。
+> Studio 沙箱已实现 `java.getElement` / `java.getElements`，与规则核同一套 typed 节点语义。若阅读端与沙箱结果不一致，以目标阅读端实测为准，不要仅为沙箱改写规则。
 ```js
 java.getElement(ruleStr: String)
 java.getElements(ruleStr: String)

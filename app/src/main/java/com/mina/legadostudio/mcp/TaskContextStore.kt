@@ -16,8 +16,8 @@ class TaskContextStore(
     private val idleMs: Long = 30 * 60_000L,
     private val freshMs: Long = 5 * 60_000L,
     private val maxContexts: Int = 16,
-    private val maxChars: Int = 2_000_000,
-    private val maxEntryChars: Int = 1_000_000,
+    private val maxChars: Int = 110 * 1024 * 1024,
+    private val maxEntryChars: Int = 100 * 1024 * 1024,
     private val minEvictIdleMs: Long = 60_000L,
     private val snapshotDir: File? = null,
 ) {

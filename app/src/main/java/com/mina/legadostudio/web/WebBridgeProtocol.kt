@@ -61,6 +61,7 @@ internal object WebBridgeProtocol {
     const val M_VERIFICATION_BROWSER_CLOSE = "verification.browser.close"
     const val M_FILE_EXPORT = "file.export"
     const val M_FILE_IMPORT = "file.import"
+    const val M_FILE_IMPORT_SOURCES = "file.importSources"
     const val M_THEME = "app.theme"
     const val M_EXIT = "app.exit"
     const val M_NOTIFICATION_REQUEST = "notification.request"
@@ -109,7 +110,7 @@ internal object WebBridgeProtocol {
         M_TOOLS_LIST, M_TOOLS_CALL, M_LOGS_DELETE,
         M_VERIFICATION_LIST, M_VERIFICATION_OPEN, M_VERIFICATION_REPAIR, M_VERIFICATION_COMPLETE,
         M_VERIFICATION_CLEAR, M_VERIFICATION_CLOSE, M_VERIFICATION_BROWSER_CLOSE,
-        M_FILE_EXPORT, M_FILE_IMPORT, M_THEME, M_EXIT,
+        M_FILE_EXPORT, M_FILE_IMPORT, M_FILE_IMPORT_SOURCES, M_THEME, M_EXIT,
         M_NOTIFICATION_REQUEST, M_NOTIFICATION_SETTINGS, M_NOTIFICATION_CHANNEL, M_OVERLAY_SETTINGS, M_OVERLAY_SET, M_BATTERY_SETTINGS, M_AUTOSTART_SETTINGS, M_READER_CLEAR,
     )
 
@@ -346,12 +347,18 @@ internal object WebBridgeProtocol {
         suspend fun exists(kind: String, id: String): Boolean
         suspend fun blockedReason(kind: String, id: String): String?
         suspend fun delete(kind: String, id: String)
+        /** operation/http 等可一次 IN 删除的类型返回 true；默认 false，保持逐条删除与既有失败语义。 */
+        fun supportsBatchDelete(kind: String): Boolean = false
+        suspend fun deleteMany(kind: String, ids: List<String>) {
+            ids.forEach { delete(kind, it) }
+        }
     }
 
     suspend fun deleteLogs(request: LogDelete, store: LogDeleteStore): LogDeleteResult {
         val deleted = mutableListOf<String>()
         val missing = mutableListOf<String>()
         val failed = mutableListOf<LogDeleteFailure>()
+        val deletable = mutableListOf<String>()
         for (id in request.ids) {
             try {
                 val reason = store.blockedReason(request.kind, id)
@@ -360,9 +367,7 @@ internal object WebBridgeProtocol {
                 } else if (!store.exists(request.kind, id)) {
                     missing += id
                 } else {
-                    store.delete(request.kind, id)
-                    if (store.exists(request.kind, id)) failed += LogDeleteFailure(id, "delete_unconfirmed")
-                    else deleted += id
+                    deletable += id
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -370,6 +375,42 @@ internal object WebBridgeProtocol {
                 failed += LogDeleteFailure(id, "delete_failed")
             }
         }
+        if (deletable.isNotEmpty() && store.supportsBatchDelete(request.kind)) {
+            try {
+                store.deleteMany(request.kind, deletable)
+                for (id in deletable) {
+                    try {
+                        if (store.exists(request.kind, id)) failed += LogDeleteFailure(id, "delete_unconfirmed")
+                        else deleted += id
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        failed += LogDeleteFailure(id, "delete_failed")
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                for (id in deletable) failed += LogDeleteFailure(id, "delete_failed")
+            }
+        } else {
+            for (id in deletable) {
+                try {
+                    store.delete(request.kind, id)
+                    if (store.exists(request.kind, id)) failed += LogDeleteFailure(id, "delete_unconfirmed")
+                    else deleted += id
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failed += LogDeleteFailure(id, "delete_failed")
+                }
+            }
+        }
+        val order = request.ids.withIndex().associate { it.value to it.index }
+        fun rank(id: String) = order[id] ?: Int.MAX_VALUE
+        deleted.sortBy { rank(it) }
+        missing.sortBy { rank(it) }
+        failed.sortBy { rank(it.id) }
         return LogDeleteResult(request.kind, deleted, missing, failed)
     }
 

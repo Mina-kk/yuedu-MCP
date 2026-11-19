@@ -1,5 +1,7 @@
 package com.mina.legadostudio.mcp
 
+import com.google.gson.JsonParser
+
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 
@@ -79,10 +81,40 @@ internal object McpResponsePayloads {
         return text.length > MAX_RESPONSE_CHARS
     }
 
-    /** 超限时内联降级的完整返回文本（含原 note 尾缀）。 */
+    /** 宿主 Web UI 本地工具内联上限：避开 12k 引用链，同时防止超大结果撑爆 WebView。 */
+    const val LOCAL_INLINE_CHARS = 1_000_000
+
+    /** 超限时内联降级的完整返回文本（含原 note 尾缀；仅保留契约对照，生产路径改走 [inlineFallbackPayload]）。 */
     fun inlineFallbackText(text: String): String {
         val note = "结果超过12000字符且无法保存引用；已内联返回前12000字符。请缩小范围，或先用 list_contexts 查看并清理闲置上下文后重试。"
         return text.take(MAX_RESPONSE_CHARS) + "\n…[" + note + "]"
+    }
+
+    /**
+     * 引用保存失败时的结构化错误：必须是完整 JSON，绝不能截断原 JSON 再拼接说明（那会让前端
+     * JSON.parse 失败后把 data=null 当成分组页，页面显示「格式错误」并清成 0 个站点）。
+     * 若原文是书源列表，尽量带回 groupTotal/sourceTotal，便于界面显示库容而非空库。
+     */
+    fun inlineFallbackPayload(text: String, limitChars: Int = MAX_RESPONSE_CHARS): Map<String, Any?> {
+        val note = "结果超过${limitChars}字符且无法保存引用；请缩小范围，或先用 list_contexts 查看并清理闲置上下文后重试。列表读取失败不代表书源已丢失。"
+        val payload = linkedMapOf<String, Any?>(
+            "error" to note,
+            "truncated" to true,
+            "resultChars" to text.length,
+        )
+        val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull() ?: return payload
+        fun number(key: String): Number? {
+            val value = obj.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber } ?: return null
+            val asLong = runCatching { value.asLong }.getOrNull() ?: return value.asDouble
+            return if (asLong in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) asLong.toInt() else asLong
+        }
+        if (obj.has("groupByDomain") && obj.get("groupByDomain").isJsonPrimitive && obj.get("groupByDomain").asJsonPrimitive.isBoolean) {
+            payload["groupByDomain"] = obj.get("groupByDomain").asBoolean
+        }
+        number("groupTotal")?.let { payload["groupTotal"] = it }
+        number("sourceTotal")?.let { payload["sourceTotal"] = it }
+        number("total")?.let { payload["total"] = it }
+        return payload
     }
 
     /** 大结果保存成功后的引用 payload：metadata + contextId/resultId/resultContextId + 3000 预览 + 中文 hint。 */

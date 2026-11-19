@@ -43,7 +43,7 @@ class HttpLogRecorder(context: Context, private val dao: StudioDao, private val 
 
     /**
      * 非阻塞记录：排队到单线程写库，用在 shouldInterceptRequest 等不能阻塞的高频回调线程。
-     * 实体构建（redact/normalize/截断）在调用线程完成，只把 DAO 写入异步化。
+     * 实体构建（redact/normalize/截断）也在写库线程完成，避免在拦截线程对正文跑正则。
      */
     fun recordAsync(draft: Draft) {
         recordAsync(draft, onSettled = null)
@@ -58,8 +58,19 @@ class HttpLogRecorder(context: Context, private val dao: StudioDao, private val 
      * 回调在写库线程触发，实现里不得再阻塞等待写库线程（WebViewCaptureEngine 只动 synchronizedSet）。
      */
     fun recordAsync(draft: Draft, onSettled: ((Boolean) -> Unit)?) {
-        val entity = if (enabled && !shouldDropForPrivateUrl(draft)) buildEntity(draft) else null
+        recordAsync({ draft }, onSettled)
+    }
+
+    /**
+     * 延迟构造 [Draft]：解码正文等重活放到写库线程，拦截回调只提交闭包。
+     * [buildDraft] 抛错视为未写入，仍回调 onSettled(false)，以免抓包会话无法注销。
+     */
+    fun recordAsync(buildDraft: () -> Draft, onSettled: ((Boolean) -> Unit)? = null) {
         asyncWriter.execute {
+            val entity = runCatching {
+                val draft = buildDraft()
+                if (enabled && !shouldDropForPrivateUrl(draft)) buildEntity(draft) else null
+            }.getOrNull()
             val ok = entity != null && runCatching { runBlocking(Dispatchers.IO) { dao.addHttpLog(entity) } }.isSuccess
             onSettled?.invoke(ok)
         }

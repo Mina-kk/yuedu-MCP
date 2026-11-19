@@ -5,11 +5,20 @@
 内置 **Legado 运行时 + MCP Server**。App 内不调用任何模型、不保存任何模型 Key。书源的制作、修复和调试全部由外部 MCP 客户端完成。
 
 - 包名：`com.mina.legadostudio`
-- 当前版本：`2.0.13`（versionCode 214，以 `app/build.gradle.kts` 为准）
+- 当前版本：`2.0.13`（versionCode 214，以 `app/build.gradle.kts` 为准；本修复分支未抬版本号）
 - 许可证：GPL-3.0
 - 上游致谢：DandanLLab/legadoSkill、LegadoTeam/legado、morluto/rea
-- 本分支下载：[2.0.13 正式签名 APK](https://github.com/Mina-kk/yuedu-MCP/releases/download/v2.0.13-rust-vue/yuedu-MCP-2.0.13-release.apk) · [版本说明与源码](https://github.com/Mina-kk/yuedu-MCP/releases/tag/v2.0.13-rust-vue)（独立 Pre-release，不替换 main 的 Latest）
+- 本分支下载：[2.0.13 Issue #2 修复包](https://github.com/Mina-kk/yuedu-MCP/releases/download/v2.0.13-issue2-fix/yuedu-MCP-2.0.13-issue2-fix-release.apk) · [修复说明](https://github.com/Mina-kk/yuedu-MCP/releases/tag/v2.0.13-issue2-fix)（独立 Pre-release，不替换 2.0.13 正式包、main 或 Latest）
+- 2.0.13 原版：[正式签名 APK](https://github.com/Mina-kk/yuedu-MCP/releases/download/v2.0.13-rust-vue/yuedu-MCP-2.0.13-release.apk) · [版本说明](https://github.com/Mina-kk/yuedu-MCP/releases/tag/v2.0.13-rust-vue)
 - 历史版本：[Releases](https://github.com/Mina-kk/yuedu-MCP/releases)
+
+## 2.0.13 Issue #2 书源列表与导入修复
+
+本节描述本修复分支当前源码（仍为 versionCode 214），对应独立 Pre-release `v2.0.13-issue2-fix`，不是把已发布的 `v2.0.13-rust-vue` 改写成新版本。根据 [Issue #2](https://github.com/Mina-kk/yuedu-MCP/issues/2) 将无搜索书源列表改为 SQL 域名分组分页，保存时按身份键取候选，避免每次全表读取正文；并修复 MCP 批量写入后应用内列表因溢出回包解析失败而误显示为 0 个站点（书源库未必丢失）。书源合集与单条导入上限统一为 100MiB，宿主流式分批写入，不再走通用 2MB 文件桥。特定 `@js` 规则保存时的语法树空指针已处理；超大 JS 字段会跳过静态语法树检查并给出警告，必填字段与 URL 校验仍执行。
+
+本机 JVM 1723 项、前端 515 项及发布契约通过，并覆盖约 10MiB 中文单条与约 95MiB 合集导入。真机列表耗时、覆盖升级与接近 100MiB 单行在设备上的读回尚未验证。应用内编辑器经 WebView 桥仍不能直接打开或保存 10MB 级正文；部分设备的 CursorWindow 可能无法读回超大单行。覆盖安装，不卸载不清数据。建议先备份书源库。
+
+其余 MCP 接入、书源操作、技能、验证与日志链路保持。**验证仍由用户手动完成，不提供自动完成。** 组件测试不能替代设备验收。构建与发布门禁见 [BUILDING.md](BUILDING.md)。
 
 ## 2.0.13 跨类型验证会话隔离修复
 

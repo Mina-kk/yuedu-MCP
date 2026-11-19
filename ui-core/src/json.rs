@@ -263,7 +263,7 @@ impl<'a> Scanner<'a> {
         // The slice is valid UTF-8 by construction (input was &str and we only
         // cut on ASCII delimiters), so this cannot fail.
         let raw = &self.b[start..self.i];
-        serde_json::from_slice::<String>(raw).map_err(|_| self.err("JSON 语法错误：非法字符串转义"))
+        decode_json_string_literal(raw).map_err(|_| self.err("JSON 语法错误：非法字符串转义"))
     }
 
     fn literal(&mut self, lit: &[u8]) -> Result<(), Issue> {
@@ -284,10 +284,147 @@ impl<'a> Scanner<'a> {
             self.i += 1;
         }
         let raw = &self.b[start..self.i];
-        serde_json::from_slice::<Value>(raw)
-            .map(|_| ())
-            .map_err(|_| self.err("JSON 语法错误：非法数字"))
+        if is_json_number(raw) {
+            Ok(())
+        } else {
+            Err(self.err("JSON 语法错误：非法数字"))
+        }
     }
+}
+
+/// RFC 8259 JSON number. Rejects leading zeros, bare '.', trailing '.', and incomplete exponents.
+fn is_json_number(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    if raw.is_empty() {
+        return false;
+    }
+    if raw[0] == b'-' {
+        i = 1;
+    }
+    if i >= raw.len() {
+        return false;
+    }
+    if raw[i] == b'0' {
+        i += 1;
+    } else if raw[i].is_ascii_digit() {
+        while i < raw.len() && raw[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < raw.len() && raw[i] == b'.' {
+        i += 1;
+        if i >= raw.len() || !raw[i].is_ascii_digit() {
+            return false;
+        }
+        while i < raw.len() && raw[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < raw.len() && (raw[i] == b'e' || raw[i] == b'E') {
+        i += 1;
+        if i < raw.len() && (raw[i] == b'+' || raw[i] == b'-') {
+            i += 1;
+        }
+        if i >= raw.len() || !raw[i].is_ascii_digit() {
+            return false;
+        }
+        while i < raw.len() && raw[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    i == raw.len()
+}
+
+fn hex4(bytes: &[u8], i: &mut usize) -> Result<u32, ()> {
+    if *i + 4 > bytes.len() {
+        return Err(());
+    }
+    let hex = std::str::from_utf8(&bytes[*i..*i + 4]).map_err(|_| ())?;
+    let value = u32::from_str_radix(hex, 16).map_err(|_| ())?;
+    *i += 4;
+    Ok(value)
+}
+
+/// Decode a complete JSON string literal (including the surrounding quotes) without starting a
+/// new serde deserializer per scalar. Unescaped strings copy the inner UTF-8; escapes are walked
+/// in the same scan context.
+fn decode_json_string_literal(raw: &[u8]) -> Result<String, ()> {
+    if raw.len() < 2 || raw[0] != b'"' || raw[raw.len() - 1] != b'"' {
+        return Err(());
+    }
+    let inner = &raw[1..raw.len() - 1];
+    if !inner.contains(&b'\\') {
+        return std::str::from_utf8(inner)
+            .map(|s| s.to_string())
+            .map_err(|_| ());
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        if inner[i] != b'\\' {
+            let rest = std::str::from_utf8(&inner[i..]).map_err(|_| ())?;
+            let ch = rest.chars().next().ok_or(())?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= inner.len() {
+            return Err(());
+        }
+        match inner[i] {
+            b'"' | b'\\' | b'/' => {
+                out.push(inner[i] as char);
+                i += 1;
+            }
+            b'b' => {
+                out.push('\u{0008}');
+                i += 1;
+            }
+            b'f' => {
+                out.push('\u{000c}');
+                i += 1;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 1;
+            }
+            b't' => {
+                out.push('\t');
+                i += 1;
+            }
+            b'u' => {
+                i += 1;
+                let cp = hex4(inner, &mut i)?;
+                if (0xD800..=0xDBFF).contains(&cp) {
+                    if i + 6 <= inner.len() && inner[i] == b'\\' && inner[i + 1] == b'u' {
+                        i += 2;
+                        let low = hex4(inner, &mut i)?;
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            let u = 0x10000 + (((cp - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
+                            out.push(char::from_u32(u).ok_or(())?);
+                        } else {
+                            return Err(());
+                        }
+                    } else {
+                        return Err(());
+                    }
+                } else if (0xDC00..=0xDFFF).contains(&cp) {
+                    return Err(());
+                } else {
+                    out.push(char::from_u32(cp).ok_or(())?);
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(out)
 }
 
 fn join_key(path: &str, key: &str) -> String {
@@ -357,6 +494,32 @@ mod tests {
     fn escaped_strings_are_decoded_for_key_comparison() {
         // "\u0061" decodes to "a", so this is a duplicate of "a".
         assert_eq!(dups(r#"{"a":1,"\u0061":2}"#), vec!["$.a"]);
+    }
+
+
+    #[test]
+    fn scalar_numbers_and_string_escapes_are_accepted_or_rejected() {
+        assert!(is_json_number(b"0"));
+        assert!(is_json_number(b"-12.5e+3"));
+        assert!(!is_json_number(b"01"));
+        assert!(!is_json_number(b"1."));
+        assert!(!is_json_number(b".5"));
+        assert!(!is_json_number(b"1e"));
+        assert_eq!(decode_json_string_literal(br#""plain""#).unwrap(), "plain");
+        assert_eq!(decode_json_string_literal(b"\"a\\nb\"").unwrap(), "a\nb");
+        assert_eq!(decode_json_string_literal(b"\"\\u0041\"").unwrap(), "A");
+        assert!(decode_json_string_literal(b"\"\\x41\"").is_err());
+        assert!(decode_json_string_literal(b"\"\\uD800\"").is_err());
+        let many: String = (0..400)
+            .map(|i| format!("\"k{i}\":{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let text = format!("{{{many}}}");
+        let mut out = Vec::new();
+        assert!(check_duplicates(&text, &mut out).is_ok(), "{out:?}");
+        assert!(out.is_empty());
+        let mut out = Vec::new();
+        assert!(check_duplicates(r#"{"a":01}"#, &mut out).is_err());
     }
 
     #[test]

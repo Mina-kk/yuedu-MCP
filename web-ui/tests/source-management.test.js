@@ -7,6 +7,12 @@ function setup() {
  return { store, wrapper: mount(SourcesPage,{ props:{store} }) }
 }
 const button = (w,t) => w.findAll('button').find(b=>b.text()===t)
+async function openDomainGroups(wrapper) {
+  const block = wrapper.findAll('details').find(d => d.find('summary').exists() && d.find('summary').text().includes('按域名分组'))
+  block.element.open = true
+  await block.trigger('toggle')
+  await flushPromises()
+}
 describe('source management',()=>{
  it('批量删除可用但快照冲突拒绝不显示成功',async()=>{
   const {store,wrapper}=setup(); await flushPromises()
@@ -25,6 +31,7 @@ describe('source management',()=>{
   const {store,wrapper}=setup(); await flushPromises()
   await wrapper.find('button[aria-expanded]').trigger('click')
   await button(wrapper,'全库分析与分组').trigger('click'); await flushPromises()
+  if (scope==='domain') await openDomainGroups(wrapper)
   await button(wrapper,scope==='all'?'清空本地全库':'删除该域名整组').trigger('click')
   await wrapper.find('[aria-label="删除确认文字"]').setValue(scope==='all'?'清空全库':'a.example')
   store.bridge.call.mockResolvedValueOnce({verified:true,scope,deletedCount:2,deletedIds:['p1','p2'],remainingCount:0,allCleared:scope==='all'})
@@ -110,6 +117,7 @@ describe('source management',()=>{
   const {store,wrapper}=setup(); await flushPromises()
   await wrapper.find('button[aria-expanded]').trigger('click')
   await button(wrapper,'全库分析与分组').trigger('click'); await flushPromises()
+  await openDomainGroups(wrapper)
   await button(wrapper,'实时检测此源').trigger('click')
   expect(store.bridge.call.mock.calls.some(([m])=>m==='sources.checkStart')).toBe(false)
   store.bridge.call.mockImplementation(async method => ({id:'job1',state:method==='sources.checkCancel'?'cancelled':'running'}))

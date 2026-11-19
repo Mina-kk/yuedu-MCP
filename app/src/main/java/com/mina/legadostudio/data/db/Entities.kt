@@ -7,7 +7,7 @@ import androidx.room.PrimaryKey
 import com.google.gson.annotations.SerializedName
 
 @Keep
-@Entity(tableName = "projects", indices = [Index("siteUrl")])
+@Entity(tableName = "projects", indices = [Index("siteUrl"), Index("updatedAt"), Index("domainKey"), Index("identityKey")])
 data class ProjectEntity(
     @PrimaryKey @SerializedName("id") val id: String,
     @SerializedName("name") val name: String,
@@ -17,7 +17,51 @@ data class ProjectEntity(
     @SerializedName("notes") val notes: String,
     @SerializedName("createdAt") val createdAt: Long,
     @SerializedName("updatedAt") val updatedAt: Long,
+    /** 与前端 sourceDomain(siteUrl) 一致，供按域名分组分页。 */
+    @SerializedName("domainKey") val domainKey: String = "",
+    /** 与 decideSave 身份桶键一致，供保存时按身份取候选，避免全表读 sourceJson。 */
+    @SerializedName("identityKey") val identityKey: String = "",
 )
+
+/**
+ * 书源列表轻量投影：排除 sourceJson / notes，避免 list_sources 每页都把整库正文读进内存。
+ */
+@Keep
+data class ProjectSummary(
+    val id: String,
+    val name: String,
+    val siteUrl: String,
+    val stage: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Keep
+data class SiteUrlCount(
+    val siteUrl: String,
+    val versionCount: Int,
+)
+
+@Keep
+data class DomainGroupCount(
+    val domainKey: String,
+    val latestAt: Long,
+    val total: Int,
+)
+
+/** 分组分页成员：比 [ProjectSummary] 多 domainKey，供 SQL 按已回填键取当前页，避免再算域名。 */
+@Keep
+data class ProjectGroupMember(
+    val id: String,
+    val name: String,
+    val siteUrl: String,
+    val stage: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val domainKey: String,
+) {
+    fun toSummary(): ProjectSummary = ProjectSummary(id, name, siteUrl, stage, createdAt, updatedAt)
+}
 
 @Keep
 @Entity(tableName = "source_revisions", indices = [Index("projectId"), Index("createdAt")])

@@ -21,6 +21,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import com.mina.legadostudio.service.McpService
 import com.mina.legadostudio.web.SafHost
+import com.mina.legadostudio.web.SafImportFile
 import com.mina.legadostudio.web.SafImportResult
 import com.mina.legadostudio.web.SafLauncher
 import com.mina.legadostudio.web.SafRequest
@@ -255,6 +256,15 @@ class MainActivity : ComponentActivity() {
                 override suspend fun import(): SafImportResult {
                     val (name, text) = saf.import()
                     return SafImportResult(name, text)
+                }
+
+                override suspend fun importLimited(maxBytes: Int): SafImportResult {
+                    val (name, text) = saf.import(maxBytes)
+                    return SafImportResult(name, text)
+                }
+
+                override suspend fun importSourcesFile(maxBytes: Int, directory: java.io.File): SafImportFile {
+                    return saf.importToFile(maxBytes, directory)
                 }
             })
             created.setVerificationBrowserOpener { session -> showVerificationBrowser(session.id, session.url) }

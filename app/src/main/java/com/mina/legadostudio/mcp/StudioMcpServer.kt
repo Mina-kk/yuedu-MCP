@@ -183,12 +183,22 @@ class StudioMcpServer(context: Context, internal val compact: Boolean = false) {
     private suspend fun boundedResult(name: String, args: JsonObject?, result: CallToolResult): CallToolResult {
         if (!McpResponsePayloads.needsResultReference(name, result, BOUNDED_TOOLS)) return result
         val text = (result.content.single() as TextContent).text
-        val inlineFallback: () -> CallToolResult = { ok(McpResponsePayloads.inlineFallbackText(text)) }
+        val inlineFallback: () -> CallToolResult = {
+            err(app.gson.toJson(McpResponsePayloads.inlineFallbackPayload(text)))
+        }
         val id = runCatching { resultStoreContextId(args) }.getOrElse { return@boundedResult inlineFallback() }
         return runCatching {
             val e = contexts.saveResult(id, text, contextFingerprint())
             ok(app.gson.toJson(McpResponsePayloads.resultReferencePayload(contexts.metadata(e), id, e.id, text)))
         }.getOrElse { inlineFallback() }
+    }
+
+    /** 本地 Web UI：列表等结果直接内联，避开与网络 MCP 共用 TaskContextStore 时引用保存失败导致的截断 JSON。 */
+    private fun localInlineResult(result: CallToolResult): CallToolResult {
+        if (result.isError == true) return result
+        val text = (result.content.singleOrNull() as? TextContent)?.text ?: return result
+        if (text.length <= McpResponsePayloads.LOCAL_INLINE_CHARS) return result
+        return err(app.gson.toJson(McpResponsePayloads.inlineFallbackPayload(text, McpResponsePayloads.LOCAL_INLINE_CHARS)))
     }
 
     internal val readOnly = ToolAnnotations(readOnlyHint = true, openWorldHint = false)
@@ -267,7 +277,7 @@ class StudioMcpServer(context: Context, internal val compact: Boolean = false) {
             ?: throw IllegalArgumentException("未知工具：$name")
         val request = CallToolRequest(CallToolRequestParams(name = name, arguments = arguments))
         return try {
-            McpToolUsageRegistry.current.track(name) { dispatchToolCallInner(name, request, handler) }
+            McpToolUsageRegistry.current.track(name) { dispatchToolCallInner(name, request, handler, bindResults = false) }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: LinkageError) {
@@ -625,7 +635,7 @@ class StudioMcpServer(context: Context, internal val compact: Boolean = false) {
     }
 
     /** 原 dispatch 链路：contextId 校验、logged 日志、err 转换与取消透传语义都不变。 */
-    private suspend fun dispatchToolCallInner(name: String, req: CallToolRequest, handler: suspend (CallToolRequest) -> CallToolResult): CallToolResult {
+    private suspend fun dispatchToolCallInner(name: String, req: CallToolRequest, handler: suspend (CallToolRequest) -> CallToolResult, bindResults: Boolean = true): CallToolResult {
         return try { logged(name, req.arguments) {
             // 只对任务上下文工具校验 contextId 存在性；cap: 抓包会话 id 与非任务工具的
             // contextId（数据筛选参数）不送 TaskContextStore.describe——否则抓包会话被
@@ -634,7 +644,8 @@ class StudioMcpServer(context: Context, internal val compact: Boolean = false) {
             req.arguments.str("contextId")
                 ?.takeIf { McpToolContextPolicy.shouldValidateTaskContext(name, it) }
                 ?.let { contexts.describe(it) }
-            boundedResult(name, req.arguments, handler(req))
+            val raw = handler(req)
+            if (bindResults) boundedResult(name, req.arguments, raw) else localInlineResult(raw)
         } } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (error: Exception) { err(error.message.orEmpty()) }
     }

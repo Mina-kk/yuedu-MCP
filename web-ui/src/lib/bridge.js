@@ -14,7 +14,7 @@ const SLOW_METHODS = new Set(['tools.call'])
 
 // SAF 文件选择器/权限确认需等待用户操作，但仍保留有界超时。
 const INTERACTIVE_METHODS = new Set([
-  'skills.import', 'skills.export', 'file.import', 'file.export',
+  'skills.import', 'skills.export', 'file.import', 'file.importSources', 'file.export',
   'logs.export', 'capture.browser.export', 'notification.request'
 ])
 

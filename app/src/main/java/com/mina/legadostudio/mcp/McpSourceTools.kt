@@ -34,7 +34,7 @@ object McpSourceTools {
 
     // ---- list_sources 分页 / 有界 query ----
     const val DEFAULT_LIST_LIMIT = 200
-    const val MAX_LIST_LIMIT = 1000
+    const val MAX_LIST_LIMIT = 20_000
     /** 与 PagedText.query 同口径：字面子串，超长明确报错，不静默截断、不全量回包。 */
     const val MAX_LIST_QUERY_CHARS = 256
     const val SNIPPET_LIMIT = 80

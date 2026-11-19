@@ -50,6 +50,28 @@ class WebLogDeleteTest {
         assertEquals("active_capture", result.failed.single().code)
     }
 
+    @Test fun `batch delete is a single deleteMany of the allowed ids`() = runBlocking {
+        val store = object : WebBridgeProtocol.LogDeleteStore {
+            val existing = mutableSetOf("1", "2", "4")
+            val batches = mutableListOf<List<String>>()
+            override suspend fun exists(kind: String, id: String) = id in existing
+            override suspend fun blockedReason(kind: String, id: String) = if (id == "4") "active_capture" else null
+            override suspend fun delete(kind: String, id: String) {
+                error("batch path should not call per-id delete")
+            }
+            override fun supportsBatchDelete(kind: String) = kind == "http"
+            override suspend fun deleteMany(kind: String, ids: List<String>) {
+                batches += ids
+                ids.filter { it != "2" }.forEach { existing.remove(it) }
+            }
+        }
+        val result = WebBridgeProtocol.deleteLogs(WebBridgeProtocol.LogDelete("http", listOf("1", "2", "3", "4")), store)
+        assertEquals(listOf(listOf("1", "2")), store.batches)
+        assertEquals(listOf("1"), result.deletedIds)
+        assertEquals(listOf("3"), result.missingIds)
+        assertEquals(listOf("2", "4"), result.failed.map { it.id })
+    }
+
     private class FakeStore : WebBridgeProtocol.LogDeleteStore {
         val existing = mutableSetOf("1", "2", "4")
         val attempts = mutableListOf<String>()

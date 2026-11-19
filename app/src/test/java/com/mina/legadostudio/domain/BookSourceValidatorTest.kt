@@ -283,4 +283,16 @@ class BookSourceValidatorTest {
         assertTrue(report.isValid)
         assertFalse(report.warnings.any { it.path == "jsLib" && (it.message.contains("顶层") || it.message.contains("不视为必错")) })
     }
+
+    @Test fun largeJsLibSkipsAstButKeepsUrlValidation() {
+        val jsLib = "x".repeat(RuleJsInspection.MAX_AST_SCRIPT_CHARS + 8)
+        val json = """{"bookSourceName":"大脚本","bookSourceUrl":"not-a-url","jsLib":"$jsLib","ruleToc":{"chapterList":"a"},"ruleContent":{"content":"b"}}"""
+        val started = System.nanoTime()
+        val report = validator.validate(json)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("AST skip should finish quickly, took ${elapsedMs}ms", elapsedMs < 5_000)
+        assertTrue(report.warnings.any { it.path == "jsLib" && it.message.contains("已跳过该字段的 AST 检查") })
+        assertTrue(report.issues.any { it.path == "bookSourceUrl" })
+        assertFalse(report.isValid)
+    }
 }

@@ -2,9 +2,28 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createStore } from '../src/store.js'
 import SourcesPage from '../src/pages/SourcesPage.vue'
+import { groupSources } from '../src/lib/source-groups.js'
 enableAutoUnmount(afterEach)
 const result = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }] })
 const row = (projectId, bookSourceUrl, updatedAt = 1) => ({ projectId, bookSourceUrl, updatedAt, bookSourceName: '同名书源', versionCount: 4 })
+function groupedPayload(rows, args = {}) {
+  const { offset = 0, limit = 20, query, domain, groupItemLimit = 20 } = args
+  let items = rows.slice()
+  if (query) {
+    const needle = String(query).toLowerCase()
+    items = items.filter(r => String(r.bookSourceName || '').toLowerCase().includes(needle) || String(r.bookSourceUrl || '').toLowerCase().includes(needle))
+  }
+  const allGroups = groupSources(items)
+  if (domain) {
+    const group = allGroups.find(g => g.domain === domain)
+    const total = group?.total || 0
+    const slice = (group?.items || []).slice(offset, offset + limit)
+    return { groupByDomain: true, domain, items: slice, total, hasMore: offset + slice.length < total, groupTotal: allGroups.length, sourceTotal: items.length, latest: group?.latest || null, offset, limit }
+  }
+  const page = allGroups.slice(offset, offset + limit)
+  const groups = page.map(g => ({ domain: g.domain, total: g.total, latest: g.latest, items: g.items.slice(0, groupItemLimit) }))
+  return { groupByDomain: true, groups, groupTotal: allGroups.length, sourceTotal: items.length, total: items.length, offset, limit, hasMore: offset + page.length < allGroups.length, items: groups.flatMap(g => g.items) }
+}
 async function page(rows, list, readResult) {
   const calls = []
   const bridge = { kind: 'android', connected: true, onEvent: () => () => {}, describe: () => ({ kind: 'android', connected: true }), call: async (method, params) => {
@@ -12,7 +31,7 @@ async function page(rows, list, readResult) {
     const args = method === 'tools.call' ? params.arguments : params
     calls.push([name, args])
     if (name === 'app.bootstrap') return { service: { running: true }, capabilities: {} }
-    if (name === 'list_sources') return list ? list(args) : result({ total: rows.length, hasMore: args.offset + args.limit < rows.length, items: rows.slice(args.offset, args.offset + args.limit) })
+    if (name === 'list_sources') return list ? list(args) : result(groupedPayload(rows, args))
     if (name === 'read_result') return readResult(args)
     if (name === 'get_source') return result({ bookSourceName: args.key, bookSourceUrl: 'https://axxsw.net/' })
     if (name === 'sources.deliver') return { copied: true, saved: true, launched: true }
@@ -25,7 +44,7 @@ async function page(rows, list, readResult) {
 describe('domain source groups', () => {
   it('reads real boundedResult references through read_result body chunks before grouping', async () => {
     const rows = [row('one', 'https://www.a.net', 1), row('two', 'https://m.a.net', 2)].map(r => ({ ...r, bookSourceName: '长名称'.repeat(5000) }))
-    const raw = JSON.stringify({ total: 2, hasMore: false, items: rows })
+    const raw = JSON.stringify(groupedPayload(rows, { offset: 0, limit: 20, groupItemLimit: 20 }))
     const { wrapper, calls } = await page([], () => result({ id: 'result:one', kind: 'result', resultId: 'result:one', resultContextId: 'ctx:one', contextId: 'ctx:one', resultChars: raw.length, totalChars: raw.length, preview: raw.slice(0, 3000), nextOffset: 3000, hasMore: true }), ({ resultId, contextId, offset, limit }) => {
       expect(resultId).toBe('result:one'); expect(contextId).toBe('ctx:one')
       const end = Math.min(offset + limit, raw.length)
@@ -43,7 +62,7 @@ describe('domain source groups', () => {
   it('groups 1001 summaries across bounded batches, expands history and delivers exact full historical ID', async () => {
     const rows = Array.from({ length: 1001 }, (_, i) => row(`project-${i}-same-tail`, i % 2 ? 'https://m.axxsw.net/' : 'https://www.axxsw.net/', i))
     const { wrapper, calls } = await page(rows)
-    expect(calls.filter(([name]) => name === 'list_sources').map(([, args]) => [args.offset, args.limit])).toEqual(Array.from({ length: Math.ceil(rows.length / 20) }, (_, i) => [i * 20, 20]))
+    expect(calls.filter(([name]) => name === 'list_sources').map(([, args]) => [args.offset, args.limit, args.groupByDomain, args.domain])).toEqual([[0, 20, true, undefined]])
     const group = wrapper.get('.source-group[data-source-domain="axxsw.net"]')
     expect(group.text()).toContain('1001 条记录')
     expect(group.findAll('.source-entry')).toHaveLength(1)
@@ -60,7 +79,7 @@ describe('domain source groups', () => {
     await historical.get('.source-row').trigger('click'); await flushPromises()
     await wrapper.get('[data-detail-back]').trigger('click'); await flushPromises()
     expect(group.get('[data-source-group-toggle]').attributes('aria-expanded')).toBe('true')
-    await group.get('[data-group-more]').trigger('click')
+    await group.get('[data-group-more]').trigger('click'); await flushPromises()
     expect(group.findAll('.source-entry')).toHaveLength(40)
     await wrapper.get('[data-selection-toggle]').trigger('click')
     await wrapper.get('input[aria-label="全选当前页"]').setValue(true)
@@ -85,7 +104,7 @@ describe('domain source groups', () => {
     expect(wrapper.findAll('.source-group')).toHaveLength(20)
     await wrapper.get('[data-selection-toggle]').trigger('click'); await wrapper.get('input[aria-label="全选当前页"]').setValue(true)
     expect(wrapper.text()).toContain('已选 20 条')
-    await wrapper.get('.pager button:last-child').trigger('click')
+    await wrapper.get('.pager button:last-child').trigger('click'); await flushPromises()
     expect(wrapper.findAll('.source-group')).toHaveLength(1)
     await wrapper.get('input[aria-label="全选当前页"]').setValue(true)
     await wrapper.get('[data-export-selected]').trigger('click'); await flushPromises()
@@ -96,7 +115,7 @@ describe('domain source groups', () => {
     const oldRows = [row('kept', 'https://old.net', 2), row('history', 'https://old.net', 1)]
     const { wrapper, calls } = await page([], ({ query }) => query === 'new'
       ? new Promise(resolve => { finish = resolve })
-      : result({ total: oldRows.length, hasMore: false, items: oldRows }))
+      : result(groupedPayload(oldRows, { offset: 0, limit: 20 })))
     await wrapper.get('[data-source-group-toggle]').trigger('click')
     await wrapper.get('[data-selection-toggle]').trigger('click')
     await wrapper.get('[data-project-id="kept"] input').setValue(true)
@@ -120,7 +139,7 @@ describe('domain source groups', () => {
       await flushPromises()
       expect.soft(wrapper.vm.$.setupState.selectedIds).toEqual(['kept'])
     }
-    finish(result({ total: 1, hasMore: false, items: [row('new', 'https://new.net')] }))
+    finish(result(groupedPayload([row('new', 'https://new.net')], { offset: 0, limit: 20 })))
     await flushPromises()
     expect(selectAll.element.disabled).toBe(false)
     expect(wrapper.findAll('.source-entry').map(r => r.attributes('data-project-id'))).toEqual(['new'])
@@ -128,20 +147,25 @@ describe('domain source groups', () => {
     expect(calls.at(-1)).toEqual(['sources.deliver', { projectIds: ['kept'], action: 'save' }])
   })
   it.each(['duplicate', 'count', 'progress', 'total', 'hasMore', 'error'])('rejects incomplete pagination: %s without displaying partial groups', async mode => {
-    const { wrapper, calls } = await page([], async ({ offset }) => {
-      if (!offset) return result({ total: 2, hasMore: true, items: [row('one', 'https://a.net')] })
+    const { wrapper, calls } = await page([], async () => {
       if (mode === 'error') throw new Error('分页失败')
-      return result({ total: mode === 'total' ? 3 : 2, hasMore: mode === 'progress' ? true : mode === 'hasMore' ? 'false' : false, items: ['count', 'progress'].includes(mode) ? [] : [row(mode === 'duplicate' ? 'one' : 'two', 'https://a.net')] })
+      const base = groupedPayload([row('one', 'https://a.net'), row('two', 'https://b.net')], { offset: 0, limit: 20 })
+      if (mode === 'duplicate') base.groups[0].items.push({ ...base.groups[0].items[0] })
+      if (mode === 'count') base.groups = []
+      if (mode === 'progress') { base.groups = []; base.hasMore = true }
+      if (mode === 'total') base.groupTotal = 99
+      if (mode === 'hasMore') base.hasMore = true
+      return result(base)
     })
-    expect(calls.filter(([name]) => name === 'list_sources')).toHaveLength(2)
+    expect(calls.filter(([name]) => name === 'list_sources')).toHaveLength(1)
     expect(wrapper.findAll('.source-group')).toHaveLength(0)
     expect(wrapper.get('[data-list-error]').text()).toBeTruthy()
   })
   it.each([false, true])('late old-query response cannot overwrite current list (failure=%s)', async fail => {
     let finish
-    const { wrapper } = await page([], ({ query }) => query === 'new' ? result({ total: 1, hasMore: false, items: [row('new', 'https://new.net')] }) : new Promise(resolve => { finish = resolve }))
+    const { wrapper } = await page([], ({ query }) => query === 'new' ? result(groupedPayload([row('new', 'https://new.net')], { offset: 0, limit: 20 })) : new Promise(resolve => { finish = resolve }))
     await wrapper.get('input[type="search"]').setValue('new'); await wrapper.get('input[type="search"]').trigger('keyup.enter'); await flushPromises()
-    finish(fail ? { isError: true, content: [{ type: 'text', text: 'old error' }] } : result({ total: 1, hasMore: false, items: [row('old', 'https://old.net')] })); await flushPromises()
+    finish(fail ? { isError: true, content: [{ type: 'text', text: 'old error' }] } : result(groupedPayload([row('old', 'https://old.net')], { offset: 0, limit: 20 }))); await flushPromises()
     expect(wrapper.findAll('.source-entry').map(r => r.attributes('data-project-id'))).toEqual(['new'])
     expect(wrapper.text()).not.toContain('old error')
   })
@@ -162,7 +186,24 @@ describe('domain source groups', () => {
   it('unmount invalidates pending pagination before another batch starts', async () => {
     let finish
     const { wrapper, calls } = await page([], () => new Promise(resolve => { finish = resolve }))
-    wrapper.unmount(); finish(result({ total: 2, hasMore: true, items: [row('one', 'https://a.net')] })); await flushPromises()
+    wrapper.unmount(); finish(result(groupedPayload([row('one', 'https://a.net')], { offset: 0, limit: 20 }))); await flushPromises()
     expect(calls.filter(([name]) => name === 'list_sources')).toHaveLength(1)
+  })
+  it('does not treat truncated overflow text as an empty library', async () => {
+    const text = '{"groupByDomain":true,"groups":' + 'x'.repeat(80) + '\n…[结果超过12000字符且无法保存引用]'
+    const { wrapper } = await page([], () => ({ content: [{ type: 'text', text }] }))
+    expect(wrapper.get('[data-list-error]').text().length).toBeGreaterThan(0)
+    expect(wrapper.text()).toContain('站点数量未知')
+    expect(wrapper.text()).not.toContain('没有书源')
+    expect(wrapper.text()).toContain('站点数量未知')
+    expect(wrapper.get('.section-sub').text()).not.toMatch(/^0 个站点/)
+  })
+  it('shows counts from structured overflow errors without wiping as zero sites', async () => {
+    const payload = { error: '结果超过12000字符且无法保存引用；列表读取失败不代表书源已丢失。', truncated: true, groupByDomain: true, groupTotal: 527, sourceTotal: 1169, resultChars: 80000 }
+    const { wrapper } = await page([], () => ({ isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }] }))
+    expect(wrapper.get('[data-list-error]').text()).toContain('无法保存引用')
+    expect(wrapper.text()).toContain('527 个站点')
+    expect(wrapper.text()).toContain('1169 条记录')
+    expect(wrapper.text()).not.toContain('没有书源')
   })
 })

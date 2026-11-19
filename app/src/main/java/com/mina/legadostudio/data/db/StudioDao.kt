@@ -17,6 +17,65 @@ interface StudioDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun saveProject(value: ProjectEntity)
     @Query("DELETE FROM projects WHERE id IN (:ids)") suspend fun deleteProjects(ids: List<String>): Int
 
+    @Query("SELECT COUNT(*) FROM projects") suspend fun projectCount(): Int
+    @Query("SELECT COUNT(*) FROM projects WHERE trim(siteUrl) = :url") suspend fun projectCountBySiteUrl(url: String): Int
+    @Query("SELECT * FROM projects WHERE trim(siteUrl) = :url ORDER BY updatedAt DESC") suspend fun projectsBySiteUrl(url: String): List<ProjectEntity>
+    @Query("SELECT id, name, siteUrl, stage, createdAt, updatedAt FROM projects ORDER BY updatedAt DESC") suspend fun allProjectSummaries(): List<ProjectSummary>
+    @Query("SELECT id, name, siteUrl, stage, createdAt, updatedAt FROM projects ORDER BY updatedAt DESC LIMIT :limit OFFSET :offset")
+    suspend fun projectSummaries(limit: Int, offset: Int): List<ProjectSummary>
+    @Query("""
+        SELECT COUNT(*) FROM projects
+        WHERE name LIKE :pattern ESCAPE '\' COLLATE NOCASE
+           OR siteUrl LIKE :pattern ESCAPE '\' COLLATE NOCASE
+    """)
+    suspend fun projectCountByNameOrUrl(pattern: String): Int
+    @Query("""
+        SELECT id, name, siteUrl, stage, createdAt, updatedAt FROM projects
+        WHERE name LIKE :pattern ESCAPE '\' COLLATE NOCASE
+           OR siteUrl LIKE :pattern ESCAPE '\' COLLATE NOCASE
+        ORDER BY updatedAt DESC LIMIT :limit OFFSET :offset
+    """)
+    suspend fun projectSummariesByNameOrUrl(pattern: String, limit: Int, offset: Int): List<ProjectSummary>
+    @Query("SELECT trim(siteUrl) AS siteUrl, COUNT(*) AS versionCount FROM projects GROUP BY trim(siteUrl)")
+    suspend fun projectVersionCounts(): List<SiteUrlCount>
+    @Query(SourceListSql.VERSION_COUNTS_FOR_URLS)
+    suspend fun projectVersionCountsForUrls(urls: List<String>): List<SiteUrlCount>
+
+    @Query(SourceListSql.DOMAIN_GROUPS)
+    suspend fun domainGroups(limit: Int, offset: Int): List<DomainGroupCount>
+    @Query(SourceListSql.DOMAIN_GROUP_COUNT)
+    suspend fun domainGroupCount(): Int
+    @Query(SourceListSql.PROJECT_SUMMARIES_BY_DOMAIN_KEYS)
+    suspend fun projectSummariesByDomainKeys(domains: List<String>): List<ProjectGroupMember>
+    @Query(SourceListSql.PROJECT_SUMMARIES_IN_DOMAIN)
+    suspend fun projectSummariesInDomain(domain: String, limit: Int, offset: Int): List<ProjectGroupMember>
+    @Query(SourceListSql.PROJECT_COUNT_IN_DOMAIN)
+    suspend fun projectCountInDomain(domain: String): Int
+    @Query(SourceListSql.LATEST_IN_DOMAIN)
+    suspend fun latestInDomain(domain: String): ProjectGroupMember?
+
+    @Query(SourceListSql.LATEST_DOMAIN_GROUPS)
+    suspend fun latestDomainGroups(limit: Int, offset: Int): List<DomainGroupCount>
+    @Query(SourceListSql.LATEST_DOMAIN_GROUP_COUNT)
+    suspend fun latestDomainGroupCount(): Int
+    @Query(SourceListSql.LATEST_PROJECT_COUNT)
+    suspend fun latestProjectCount(): Int
+    @Query(SourceListSql.LATEST_PROJECT_SUMMARIES_BY_DOMAIN_KEYS)
+    suspend fun latestProjectSummariesByDomainKeys(domains: List<String>): List<ProjectGroupMember>
+    @Query(SourceListSql.LATEST_PROJECT_SUMMARIES_IN_DOMAIN)
+    suspend fun latestProjectSummariesInDomain(domain: String, limit: Int, offset: Int): List<ProjectGroupMember>
+    @Query(SourceListSql.LATEST_PROJECT_COUNT_IN_DOMAIN)
+    suspend fun latestProjectCountInDomain(domain: String): Int
+    @Query(SourceListSql.LATEST_ONLY_IN_DOMAIN)
+    suspend fun latestOnlyInDomain(domain: String): ProjectGroupMember?
+
+    @Query("SELECT * FROM projects WHERE identityKey = :key")
+    suspend fun projectsByIdentityKey(key: String): List<ProjectEntity>
+    @Query("SELECT * FROM projects WHERE identityKey = ''")
+    suspend fun projectsWithBlankIdentityKey(): List<ProjectEntity>
+    @Query("SELECT COUNT(*) FROM projects WHERE identityKey = ''")
+    suspend fun blankIdentityKeyCount(): Int
+
     /** Room holds the database write transaction across comparison, exact deletion and readback.
      * All writers (including REPLACE) serialize at SQLite, not a UI-only mutex.
      * Any whole-library change rejects the entire operation; never retry with fresher IDs.
@@ -101,16 +160,16 @@ interface StudioDao {
     /** 同一 contextId 的总数（分页总额外信息）。 */
     @Query("SELECT COUNT(*) FROM http_logs WHERE contextId=:contextId") suspend fun countHttpLogsByContextId(contextId: String): Int
     /**
-     * 抓包会话摘要：按 contextId LIKE 'cap:%' 前缀分组（逐次抓包/可见浏览器/无头 WebView 都落这里）。
+     * 抓包会话摘要：按 contextId 前缀范围 ['cap:','cap;') 分组（比 LIKE 'cap:%' 更易走 contextId 索引；LIKE 默认大小写不敏感）（逐次抓包/可见浏览器/无头 WebView 都落这里）。
      * MIN(id)/MAX(id) 是该会话首/末条事务的稳定游标；MAX(createdAt) 用于新→旧分页。
      * lastStatus 取「入库序末行」的状态码（ORDER BY id DESC LIMIT 1）而非 MAX(statusCode)——
      * 后者对浏览器多资源会话会拿任意资源的最大码冒充「最终状态」，语义错误。
      * hasOnce/webviewKinds/summaryBody 供调用方做来源识别：缺可靠 originKind 的旧会话如实报「未知」。
      */
-    @Query("SELECT contextId AS contextId, MIN(id) AS firstLogId, MAX(id) AS latestLogId, COUNT(*) AS totalCount, MAX(createdAt) AS lastAt, MIN(createdAt) AS firstAt, SUM(CASE WHEN originKind='capture_hop' THEN 1 ELSE 0 END) AS hopCount, (SELECT h.statusCode FROM http_logs h WHERE h.contextId=http_logs.contextId ORDER BY h.id DESC LIMIT 1) AS lastStatus, MAX(CASE WHEN originKind IN ('capture_once','capture_hop') THEN 1 ELSE 0 END) AS hasOnce, GROUP_CONCAT(DISTINCT originKind) AS webviewKinds, (SELECT h.responseBody FROM http_logs h WHERE h.contextId=http_logs.contextId AND h.originKind='webview_capture' ORDER BY h.id DESC LIMIT 1) AS summaryBody FROM http_logs WHERE contextId LIKE 'cap:%' GROUP BY contextId ORDER BY MAX(createdAt) DESC LIMIT :limit OFFSET :offset")
+    @Query("SELECT contextId AS contextId, MIN(id) AS firstLogId, MAX(id) AS latestLogId, COUNT(*) AS totalCount, MAX(createdAt) AS lastAt, MIN(createdAt) AS firstAt, SUM(CASE WHEN originKind='capture_hop' THEN 1 ELSE 0 END) AS hopCount, (SELECT h.statusCode FROM http_logs h WHERE h.contextId=http_logs.contextId ORDER BY h.id DESC LIMIT 1) AS lastStatus, MAX(CASE WHEN originKind IN ('capture_once','capture_hop') THEN 1 ELSE 0 END) AS hasOnce, GROUP_CONCAT(DISTINCT originKind) AS webviewKinds, (SELECT h.responseBody FROM http_logs h WHERE h.contextId=http_logs.contextId AND h.originKind='webview_capture' ORDER BY h.id DESC LIMIT 1) AS summaryBody FROM http_logs WHERE contextId >= 'cap:' AND contextId < 'cap;' GROUP BY contextId ORDER BY MAX(createdAt) DESC LIMIT :limit OFFSET :offset")
     suspend fun captureSessionSummaries(limit: Int, offset: Int): List<CaptureSessionSummary>
     /** 抓包会话总数（list_captures 分页 total，cap:% 全口径）。 */
-    @Query("SELECT COUNT(DISTINCT contextId) FROM http_logs WHERE contextId LIKE 'cap:%'") suspend fun countCaptureSessions(): Int
+    @Query("SELECT COUNT(DISTINCT contextId) FROM http_logs WHERE contextId >= 'cap:' AND contextId < 'cap;'") suspend fun countCaptureSessions(): Int
     /**
      * 抓包会话 keyset 页（新→旧）：游标是上一页末行的 (lastAt, latestLogId)，
      * `WHERE (MAX(createdAt), MAX(id)) < (:beforeLastAt, :beforeLatestId)` 按聚合键向下翻。
@@ -118,7 +177,7 @@ interface StudioDao {
      * （删除后 OFFSET 翻页会整体错位跳过紧邻会话，keyset 只认锚点不受影响）。
      * lastAt DESC 为序内会话 lastAt 相同（并发同日同毫秒）时用 latestLogId 定胜负。
      */
-    @Query("SELECT contextId AS contextId, MIN(id) AS firstLogId, MAX(id) AS latestLogId, COUNT(*) AS totalCount, MAX(createdAt) AS lastAt, MIN(createdAt) AS firstAt, SUM(CASE WHEN originKind='capture_hop' THEN 1 ELSE 0 END) AS hopCount, (SELECT h.statusCode FROM http_logs h WHERE h.contextId=http_logs.contextId ORDER BY h.id DESC LIMIT 1) AS lastStatus, MAX(CASE WHEN originKind IN ('capture_once','capture_hop') THEN 1 ELSE 0 END) AS hasOnce, GROUP_CONCAT(DISTINCT originKind) AS webviewKinds, (SELECT h.responseBody FROM http_logs h WHERE h.contextId=http_logs.contextId AND h.originKind='webview_capture' ORDER BY h.id DESC LIMIT 1) AS summaryBody FROM http_logs WHERE contextId LIKE 'cap:%' GROUP BY contextId HAVING (MAX(createdAt) < :beforeLastAt OR (MAX(createdAt) = :beforeLastAt AND MAX(id) < :beforeLatestId)) ORDER BY MAX(createdAt) DESC, MAX(id) DESC LIMIT :limit")
+    @Query("SELECT contextId AS contextId, MIN(id) AS firstLogId, MAX(id) AS latestLogId, COUNT(*) AS totalCount, MAX(createdAt) AS lastAt, MIN(createdAt) AS firstAt, SUM(CASE WHEN originKind='capture_hop' THEN 1 ELSE 0 END) AS hopCount, (SELECT h.statusCode FROM http_logs h WHERE h.contextId=http_logs.contextId ORDER BY h.id DESC LIMIT 1) AS lastStatus, MAX(CASE WHEN originKind IN ('capture_once','capture_hop') THEN 1 ELSE 0 END) AS hasOnce, GROUP_CONCAT(DISTINCT originKind) AS webviewKinds, (SELECT h.responseBody FROM http_logs h WHERE h.contextId=http_logs.contextId AND h.originKind='webview_capture' ORDER BY h.id DESC LIMIT 1) AS summaryBody FROM http_logs WHERE contextId >= 'cap:' AND contextId < 'cap;' GROUP BY contextId HAVING (MAX(createdAt) < :beforeLastAt OR (MAX(createdAt) = :beforeLastAt AND MAX(id) < :beforeLatestId)) ORDER BY MAX(createdAt) DESC, MAX(id) DESC LIMIT :limit")
     suspend fun captureSessionSummariesBefore(beforeLastAt: Long, beforeLatestId: Long, limit: Int): List<CaptureSessionSummary>
     /** 会话当前末行 id：poll_capture 增量游标基线，MAX(id) 而非 createdAt（并发写入不乱序）。 */
     @Query("SELECT MAX(id) FROM http_logs WHERE contextId=:contextId") suspend fun latestHttpLogIdByContextId(contextId: String): Long?
