@@ -76,6 +76,9 @@ class RhinoEvaluator(
             bookName = { boundVariables?.bookNameOrNull() ?: (bindings["book"] as? Map<*, *>)?.get("name")?.toString() },
             chapterTitle = { boundVariables?.chapterTitleOrNull() ?: (bindings["chapter"] as? Map<*, *>)?.get("title")?.toString() },
         )
+        // bindings 指定 cache 实现时用同一个实例（debug 链路要共享一份观测缓存——
+        // 否则每个 JS 段各自拿到全新的 CacheJsApi，SnapshottingCache 的写入痕迹会分段丢失）
+        val activeCache = bindings["cache"] as? CacheJsApi ?: CacheJsApi()
         val api = StudioJsApi(
             fetcher, { line -> logs += line; jsLogSink?.invoke(line) }, webViewLoader, cookies, userAgentProvider, httpLogs,
             useCookieJar = bindings[BINDING_USE_COOKIE_JAR] as? Boolean ?: true,
@@ -84,6 +87,7 @@ class RhinoEvaluator(
             verificationProvider = verificationProvider,
             browserAwaitProvider = browserAwaitProvider,
             runtimeContext = runtimeContext,
+            cacheStore = activeCache,
         )
         val started = System.currentTimeMillis()
         // 每次求值挂一套全新标准对象作用域：var 声明与原型修改都不跨调用泄漏；
@@ -97,9 +101,7 @@ class RhinoEvaluator(
         scope.put("src", runtimeContext.srcForEvaluation())
         // 官方同名对象：cookie/cache/source。bindings 传入的 source 状态图包成 SourceJsApi，JS 写入回传调试流程
         scope.put("cookie", CookieJsApi(cookies))
-        // bindings 指定 cache 实现时用同一个实例（debug 链路要共享一份观测缓存——
-        // 否则每个 JS 段各自拿到全新的 CacheJsApi，SnapshottingCache 的写入痕迹会分段丢失）
-        scope.put("cache", bindings["cache"] as? CacheJsApi ?: CacheJsApi())
+        scope.put("cache", activeCache)
         val jsoup = JsoupJsApi()
         scope.put("Jsoup", jsoup)
         // AI 常把官方 java.ajax 风格与 org.jsoup.Jsoup 包路径混写；沙箱没有 Java 包树，
@@ -197,10 +199,20 @@ class RhinoEvaluator(
                 scriptError?.columnNumber ?: -1,
             )
         }
+        val envGap = error.findRuntimeEnvironmentException()
         val scriptContext = scriptError?.lineNumber?.takeIf { it > 0 }?.let { line ->
             lineContext(script.orEmpty(), line)?.let { "\n[规则 JS 第${line}行] $it" }
                 ?: lineContext(jsLib.orEmpty(), line)?.let { "\n[jsLib 第${line}行（可能对应）] $it" }
         }.orEmpty()
+        if (envGap != null) {
+            val capTag = envGap.capability?.takeIf { it.isNotBlank() }?.let { ":$it" }.orEmpty()
+            return com.script.ScriptException(
+                "${envGap.message.orEmpty()}$scriptContext\n[sandbox_capability_gap$capTag] 属沙箱环境能力边界（非书源规则错误），请结合阅读端实测。",
+                scriptError?.fileName,
+                scriptError?.lineNumber ?: -1,
+                scriptError?.columnNumber ?: -1,
+            ).also { it.initCause(envGap) }
+        }
         val message = error.message.orEmpty()
         val firstLine = message.substringBefore('\n')
         // ReferenceError（变量未定义）优先于「方法不存在」分类：`x is not defined` 同时命中
@@ -248,6 +260,16 @@ class RhinoEvaluator(
             scriptError?.lineNumber ?: -1,
             scriptError?.columnNumber ?: -1,
         ).also { it.initCause(error.cause ?: error) }
+    }
+
+    private fun Throwable?.findRuntimeEnvironmentException(): ReaderRuntimeEnvironmentException? {
+        val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+        var current = this
+        while (current != null && seen.add(current)) {
+            if (current is ReaderRuntimeEnvironmentException) return current
+            current = current.cause
+        }
+        return null
     }
 
     private fun Throwable?.causeChainContainsSanitizedInput(): Boolean {
@@ -389,32 +411,42 @@ class RhinoEvaluator(
          */
         private val STUDIO_API_METHODS = setOf(
             "log", "logType", "toast", "longToast", "upLoginData", "getVerificationCode",
-            "ajax", "ajaxAll", "connect", "get", "post", "head", "startBrowserAwait", "webView",
-            "setContent", "getString", "getStringList", "put",
+            "ajax", "ajaxAll", "connect", "get", "post", "head", "startBrowserAwait", "webView", "webViewAjax",
+            "setContent", "getString", "getStringList", "getElement", "getElements", "put",
             "encodeURI", "base64Encode", "base64Decode", "base64DecodeToByteArray",
             "md5Encode", "md5Encode16", "sha1Encode", "sha256Encode", "digestHex", "digestBase64Str",
             "HMacHex", "HMacBase64", "hexEncodeToString", "hexDecodeToString", "hexDecodeToByteArray",
             "strToBytes", "bytesToStr", "htmlFormat", "timeFormat", "timeFormatUTC", "toURL",
-            "randomUUID", "getWebViewUA", "getCookie", "setCookie", "createSymmetricCrypto",
+            "randomUUID", "getWebViewUA", "getCookie", "setCookie", "clearCookie",
+            "createSymmetricCrypto", "createAsymmetricCrypto", "createSign",
+            "aesDecodeToByteArray", "aesDecodeToString", "aesDecodeArgsBase64Str",
+            "aesBase64DecodeToByteArray", "aesBase64DecodeToString",
+            "aesEncodeToByteArray", "aesEncodeToString", "aesEncodeToBase64ByteArray", "aesEncodeToBase64String",
+            "desDecodeToString", "desBase64DecodeToString", "desEncodeToString", "desEncodeToBase64String",
+            "tripleDESDecodeStr", "tripleDESEncodeStr",
+            "toNumChapter", "cacheFile", "importScript", "androidId", "deviceID",
             "fetchFont", "decodeWoff2", "queryTTF", "replaceFont",
         )
         // 与 evaluateRaw 实际注入的对象/方法保持一致；新增 API 时同步更新本清单与
         // references/js-api.md「Studio 沙箱可用 API 清单」一节。
         private const val API_HINT = "\n【API 提示】以上是确凿的「方法不存在/签名不匹配」错误。以下清单为沙箱已实现范围；清单外接口在阅读端通常可用，禁止为让沙箱通过而改写规则。沙箱实际可用 API：\n" +
             "java.*：log(msg) logType(obj) toast(msg) longToast(msg)；ajax(url) ajaxAll(urls) connect(url[,header][,methodOrTimeout][,body][,charset]) " +
-            "get(url[,headers][,timeout毫秒]) post(url,body[,headers][,timeout毫秒]) head(url[,headers][,timeout毫秒]) webView(url|html,url,js) startBrowserAwait(url,title?,refetch?) fetchFont(url) " +
+            "get(url[,headers][,timeout毫秒]) post(url,body[,headers][,timeout毫秒]) head(url[,headers][,timeout毫秒]) webView(html?,url,js?) webViewAjax(html?,url,js?) startBrowserAwait(url,title?,refetch?) fetchFont(url) " +
             "decodeWoff2(data) queryTTF(data) replaceFont(text,errFont,correctFont[,filter])；" +
             "setContent(html) getString(rule,content?) getStringList(rule,content?) getElement(rule) getElements(rule) put(key,value) get(key或url[,headers])；" +
-            "encodeURI(str,charset?) base64Encode(str) base64Decode(str,charset?) base64DecodeToByteArray(str) " +
-            "md5Encode(str) md5Encode16(str) sha1Encode(str) sha256Encode(str) digestHex(str,算法) digestBase64Str(str,算法) HMacHex(str,算法,key) HMacBase64(str,算法,key) " +
-            "hexEncodeToString(str) hexDecodeToString(str) hexDecodeToByteArray(str) strToBytes(str,charset?) bytesToStr(bytes,charset?) " +
-            "htmlFormat(str) timeFormat(time[,format]) timeFormatUTC(time,format,时区偏移毫秒) toURL(url[,baseUrl]) randomUUID() getWebViewUA() " +
-            "getCookie(url[,key]) setCookie(url,cookie) createSymmetricCrypto(transformation,key,iv?) java.lang.Thread.sleep(ms)\n" +
+            "encodeURI(str,charset?) base64Encode(str|bytes[,flags]) base64Decode(str,charset?) base64DecodeToByteArray(str) " +
+            "md5Encode(str) md5Encode16(str) sha1Encode(str) sha256Encode(str) digestHex(str|bytes,算法) digestBase64Str(str|bytes,算法) HMacHex(str|bytes,算法,key) HMacBase64(str|bytes,算法,key) " +
+            "hexEncodeToString(str|bytes) hexDecodeToString(str) hexDecodeToByteArray(str) strToBytes(str,charset?) bytesToStr(bytes,charset?) " +
+            "htmlFormat(str) timeFormat(time[,format]) timeFormatUTC(time,format,时区偏移毫秒) toURL(url[,baseUrl]) toNumChapter(str) randomUUID() getWebViewUA() " +
+            "getCookie(url[,key]) setCookie(url,cookie) clearCookie(url) cacheFile(url[,saveTime]) importScript(httpUrl) " +
+            "createSymmetricCrypto(transformation,key,iv?) createAsymmetricCrypto(transformation) createSign(algorithm) " +
+            "aesDecodeToByteArray/aesDecodeToString/aesDecodeArgsBase64Str/aesBase64DecodeToByteArray/aesBase64DecodeToString/aesEncodeToByteArray/aesEncodeToString/aesEncodeToBase64ByteArray/aesEncodeToBase64String " +
+            "desDecodeToString/desBase64DecodeToString/desEncodeToString/desEncodeToBase64String/tripleDESDecodeStr/tripleDESEncodeStr java.lang.Thread.sleep(ms)\n" +
             "Jsoup.*（全局对象）：Jsoup.parse(html[,baseUri]) Jsoup.parseBodyFragment(html) Jsoup.connect(url)；org.jsoup.Jsoup.* 写法已桥接到同一对象，但 Packages.org.jsoup 不可用。\n" +
-            "cookie.*：getCookie(url) getKey(url,key) setCookie(url,cookie) replaceCookie(url,cookie) removeCookie(url) setWebCookie(url,cookie)\n" +
-            "cache.*：put(key,value,saveTime秒?) get(key) delete(key) putMemory(key,value) getFromMemory(key) deleteMemory(key)\n" +
-            "source.*：getVariable() setVariable(json) putVariable(json) put(key,value) get(key) " +
-            "getLoginInfo([key]) getLoginInfoMap() putLoginInfo(json或map或key,value)（登录信息为进程内桩存储，默认空）\n" +
+            "cookie.*：getCookie(url) getKey(url,key) setCookie(url,cookie) replaceCookie(url,cookie) removeCookie(url) setWebCookie(url,cookie) cookieToMap(cookie) mapToCookie(map) mergeCookies(...)\n" +
+            "cache.*：put(key,value,saveTime秒?) get(key) delete(key) putMemory(key,value) getFromMemory(key) deleteMemory(key) putFile(key,val[,saveTime]) getFile(key) getInt/getLong/getDouble/getFloat(key)\n" +
+            "source.*：getKey() getVariable() setVariable(json) putVariable(json) put(key,value) get(key) " +
+            "getLoginInfo([key]) getLoginInfoMap() putLoginInfo(json或map或key,value) removeLoginInfo() getLoginHeader() getLoginHeaderMap() putLoginHeader(json或map) removeLoginHeader()（登录信息为进程内桩存储，默认空）\n" +
             "book.*（官方 Book 属性可读写）：bookUrl tocUrl origin originName name author kind coverUrl intro type " +
             "latestChapterTitle totalChapterNum durChapterTitle durChapterIndex canUpdate variable 等；" +
             "putVariable(key,value) getVariable(key?) putCustomVariable(json) getVariableMap() setVariableMap(map) " +
@@ -423,10 +455,10 @@ class RhinoEvaluator(
             "putVariable/getVariable putLyric putImgUrl update\\n" +
             "内置变量：java result(上一步结果) src(同 result) baseUrl cookie cache source book chapter。\\n" +
             "java.getVerificationCode(url)：拉验真图片→手机验证中心 image_code 会话等输入（最长120s）；取消/超时返回空串，拉图失败抛错。\n" +
-            "官方有但沙箱为桩实现（能调用、返回空值并记日志提示，真机行为不同）：java.upLoginData(data?)\n" +
-            "官方有但沙箱未实现（写了必报错）：java.importScript java.cacheFile java.toNumChapter java.t2s/s2t " +
-            "java.androidId java.openUrl java.searchBook java.startBrowser java.getReadBookConfig/getThemeConfig " +
-            "java.downloadFile/readTxtFile 等文件读写 java.getZip*/getRar*/get7z* java.createAsymmetricCrypto/createSign；" +
+            "官方有但沙箱为桩实现（能调用、返回固定模拟值并记日志提示，真机行为不同）：java.upLoginData(data?) java.androidId() java.deviceID()\n" +
+            "官方有但沙箱未实现或仅支持远程 http(s)（本地路径/私有 API 报能力边界）：java.importScript(仅http/s) java.cacheFile(仅http/s) java.t2s/s2t " +
+            "java.openUrl java.searchBook java.startBrowser java.getReadBookConfig/getThemeConfig " +
+            "java.downloadFile/readTxtFile 等本地文件读写 java.getZip*/getRar*/get7z*；\n" +
             "java.lang.* 仅注入 Thread.sleep，其它标准库类经 Packages.* 调用（如 new Packages.java.lang.String(b,\"UTF-8\")）；部分阅读分支没有 java.lang（jl=undefined），跨分支书源睡眠写 Packages.java.lang.Thread.sleep(ms)。\n" +
             "完整说明见 references/js-api.md「Studio 沙箱可用 API 清单」。"
     }
@@ -465,6 +497,7 @@ class StudioJsApi(
      * 为 null 时按本次求值内容建一个空上下文（eval_js 等独立求值路径）。
      */
     private val runtimeContext: ReaderRuntimeContext? = null,
+    private val cacheStore: CacheJsApi? = null,
 ) {
     /** 官方兼容：java.lang.Thread.sleep(ms)（沙箱仅放行这一个 java.lang 用法，其余包路径不可用） */
     @JvmField
@@ -585,6 +618,7 @@ class StudioJsApi(
     private val memoryStore = java.util.concurrent.ConcurrentHashMap<String, Any?>()
     /** 「真机 java.get/post 传 null headers 可能 NPE」警告每次求值只记一次 */
     private var nullHeadersWarned = false
+    private var deviceStubWarned = false
 
     /** queryTTF 结果缓存：按字体字节 sha256 作键，LRU 上限 8 份（反爬字体通常几十 KB，解析一次够用整轮调试） */
     private val ttfCache = object : LinkedHashMap<String, com.mina.legadostudio.network.QueryTTF>(16, 0.75f, true) {
@@ -737,21 +771,45 @@ class StudioJsApi(
     @JvmOverloads
     fun encodeURI(value: String, charset: String = "UTF-8"): String = URLEncoder.encode(value, charset).replace("+", "%20")
     fun base64Encode(value: String): String = Base64.getEncoder().withoutPadding().encodeToString(value.toByteArray())
+    fun base64Encode(value: ByteArray): String = Base64.getEncoder().encodeToString(value)
+    fun base64Encode(value: String, flags: Int): String {
+        val urlSafe = (flags and 8) != 0
+        val noWrap = (flags and 2) != 0
+        val noPadding = (flags and 1) != 0
+        val encoder = when {
+            urlSafe && noPadding -> Base64.getUrlEncoder().withoutPadding()
+            urlSafe -> Base64.getUrlEncoder()
+            noPadding -> Base64.getEncoder().withoutPadding()
+            else -> Base64.getEncoder()
+        }
+        val encoded = encoder.encodeToString(value.toByteArray())
+        return if (noWrap) encoded.replace("\n", "").replace("\r", "") else encoded
+    }
     @JvmOverloads
     fun base64Decode(value: String, charset: String = "UTF-8"): String = String(Base64.getDecoder().decode(value), java.nio.charset.Charset.forName(charset))
     fun base64DecodeToByteArray(value: String): ByteArray = Base64.getDecoder().decode(value)
     fun md5Encode(value: String): String = digest(value, "MD5")
     fun md5Encode16(value: String): String = md5Encode(value).substring(8, 24)
     fun digestHex(data: String, algorithm: String): String = digest(data, algorithm)
+    fun digestHex(data: ByteArray, algorithm: String): String =
+        MessageDigest.getInstance(algorithm).digest(data).joinToString("") { "%02x".format(it) }
     fun digestBase64Str(data: String, algorithm: String): String =
         Base64.getEncoder().encodeToString(MessageDigest.getInstance(algorithm).digest(data.toByteArray()))
+    fun digestBase64Str(data: ByteArray, algorithm: String): String =
+        Base64.getEncoder().encodeToString(MessageDigest.getInstance(algorithm).digest(data))
     /** 官方 JsEncodeUtils.HMacHex/HMacBase64（官方就叫大写 HMac 开头，不额外提供小写别名——大小写并存会让 Rhino 把方法当 CatchableJavaFunction 引用而非调用） */
     @Suppress("FunctionName")
     fun HMacHex(data: String, algorithm: String, key: String): String =
         hmac(data, algorithm, key).joinToString("") { "%02x".format(it) }
     @Suppress("FunctionName")
+    fun HMacHex(data: ByteArray, algorithm: String, key: ByteArray): String =
+        hmacBytes(data, algorithm, key).joinToString("") { "%02x".format(it) }
+    @Suppress("FunctionName")
     fun HMacBase64(data: String, algorithm: String, key: String): String =
         Base64.getEncoder().encodeToString(hmac(data, algorithm, key))
+    @Suppress("FunctionName")
+    fun HMacBase64(data: ByteArray, algorithm: String, key: ByteArray): String =
+        Base64.getEncoder().encodeToString(hmacBytes(data, algorithm, key))
     @JvmOverloads
     fun timeFormat(value: Long, format: String = "yyyy-MM-dd HH:mm:ss"): String = java.text.SimpleDateFormat(format, java.util.Locale.getDefault()).format(java.util.Date(value))
     fun timeFormatUTC(time: Long, format: String, sh: Int): String =
@@ -770,7 +828,23 @@ class StudioJsApi(
         return all.split(';').map { it.trim() }.firstOrNull { it.substringBefore('=') == key }?.substringAfter('=', "").orEmpty()
     }
     fun setCookie(url: String, cookie: String) { cookies?.set(url, cookie) ?: error("CookieStore 不可用") }
+    fun clearCookie(url: String) { cookies?.clear(url) ?: error("CookieStore 不可用") }
+    fun androidId(): String {
+        warnDeviceStub("java.androidId")
+        return "sandbox-android-id"
+    }
+    fun deviceID(): String {
+        warnDeviceStub("java.deviceID")
+        return "sandbox-device-id"
+    }
+    private fun warnDeviceStub(api: String) {
+        if (!deviceStubWarned) {
+            deviceStubWarned = true
+            logger("$api 为沙箱桩实现：返回固定测试标识；真机行为与设备/阅读安装实例相关")
+        }
+    }
     fun hexEncodeToString(value: String): String = value.toByteArray().joinToString("") { "%02x".format(it) }
+    fun hexEncodeToString(value: ByteArray): String = value.joinToString("") { "%02x".format(it) }
     fun hexDecodeToString(value: String): String = String(value.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
     fun sha1Encode(value: String): String = digest(value, "SHA-1")
     fun sha256Encode(value: String): String = digest(value, "SHA-256")
@@ -813,6 +887,78 @@ class StudioJsApi(
         return result.html
     }
     fun webView(url: String): String? = webView(null, url, null)
+
+    /** 官方 JsExtensions.webViewAjax：沙箱复用同一受限 WebView 通道 */
+    fun webViewAjax(html: String?, url: String?, js: String?): String? = webView(html, url, js)
+
+    /** 官方 JsExtensions.toNumChapter：章节中文数字转阿拉伯数字（如 第十二章 -> 第12章） */
+    fun toNumChapter(s: String?): String? {
+        if (s == null) return null
+        val matcher = CN_CHAPTER_PATTERN.matcher(s)
+        val sb = StringBuffer()
+        while (matcher.find()) {
+            val prefix = matcher.group(1)
+            val numStr = matcher.group(2)
+            val suffix = matcher.group(3)
+            val parsed = chineseNumeralToLong(numStr)
+            val rep = if (parsed != null) "$prefix$parsed$suffix" else matcher.group(0)
+            matcher.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(rep))
+        }
+        matcher.appendTail(sb)
+        return sb.toString()
+    }
+
+    /**
+     * 官方 JsExtensions.cacheFile(urlStr, saveTime)：沙箱仅支持 http(s) 远程文本缓存。
+     * 非 http(s) 路径抛 ReaderRuntimeEnvironmentException（沙箱能力边界，不静默返回空）。
+     */
+    @JvmOverloads
+    fun cacheFile(urlStr: String, saveTime: Int = 0): String {
+        val raw = urlStr.trim()
+        if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
+            throw ReaderRuntimeEnvironmentException("java.cacheFile：沙箱仅支持 http(s) 远程 URL，不支持本地路径")
+                .withCapability("cacheFile")
+        }
+        val parsed = raw.toHttpUrlOrNull()
+            ?: throw ReaderRuntimeEnvironmentException("java.cacheFile：URL 无法解析：${ReaderRequestTemplate.redactUrl(raw)}")
+                .withCapability("cacheFile")
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            throw ReaderRuntimeEnvironmentException("java.cacheFile：URL 不允许内嵌用户名/密码：${ReaderRequestTemplate.redactUrl(raw)}")
+                .withCapability("cacheFile")
+        }
+        val cacheKey = "cacheFile:$raw"
+        if (saveTime >= 0) {
+            cacheStore?.get(cacheKey)?.let { return it }
+        }
+        val result = fetcher.fetch(
+            HttpFetcher.FetchRequest(
+                url = raw,
+                method = "GET",
+                timeoutSec = 30,
+                maxBodyBytes = ReaderRequestTemplate.MAX_JS_LIB_BYTES.toLong(),
+                origin = withKind("js_cacheFile"),
+                useCookieJar = useCookieJar,
+            )
+        )
+        if (result.code !in 200..299) {
+            throw ReaderRuntimeEnvironmentException("java.cacheFile：远程请求 HTTP ${result.code}：${ReaderRequestTemplate.redactUrl(raw)}")
+                .withCapability("cacheFile")
+        }
+        if (saveTime >= 0) {
+            cacheStore?.put(cacheKey, result.body, saveTime.toLong())
+        }
+        return result.body
+    }
+
+    /** 官方 JsExtensions.importScript(path)：http(s) 走受限 cacheFile，本地脚本路径报环境边界 */
+    fun importScript(path: String): String {
+        val trimmed = path.trim()
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            return cacheFile(trimmed)
+        }
+        throw ReaderRuntimeEnvironmentException("java.importScript：沙箱仅支持 http(s) 远程脚本，不支持读取本地文件")
+            .withCapability("importScript")
+    }
 
     /**
      * 字体专用抓取：仅放行字体 Content-Type 或 .woff/.woff2/.ttf/.otf URL 的响应，
@@ -967,17 +1113,272 @@ class StudioJsApi(
     }
     private fun digest(value: String, algorithm: String): String = MessageDigest.getInstance(algorithm).digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    private fun hmac(data: String, algorithm: String, key: String): ByteArray {
+    private fun hmac(data: String, algorithm: String, key: String): ByteArray =
+        hmacBytes(data.toByteArray(), algorithm, key.toByteArray())
+
+    private fun hmacBytes(data: ByteArray, algorithm: String, key: ByteArray): ByteArray {
         val normalized = if (algorithm.startsWith("Hmac", true)) algorithm else "Hmac$algorithm"
         return javax.crypto.Mac.getInstance(normalized).run {
-            init(javax.crypto.spec.SecretKeySpec(key.toByteArray(), normalized))
-            doFinal(data.toByteArray())
+            init(javax.crypto.spec.SecretKeySpec(key, normalized))
+            doFinal(data)
         }
     }
 
     @JvmOverloads
     fun createSymmetricCrypto(transformation: String, key: Any, iv: Any? = null): StudioSymmetricCrypto =
         StudioSymmetricCrypto(transformation, key, iv)
+
+    fun createAsymmetricCrypto(transformation: String): StudioAsymmetricCrypto =
+        StudioAsymmetricCrypto(transformation)
+
+    fun createSign(algorithm: String): StudioSign = StudioSign(algorithm)
+
+    // ---- AES / DES / 3DES 便捷封装（对齐官方 JsEncodeUtils） ----
+
+    @JvmOverloads
+    fun aesDecodeToByteArray(str: String, key: String, transformation: String, iv: String? = ""): ByteArray? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).decrypt(str.toByteArray())
+
+    @JvmOverloads
+    fun aesDecodeToString(str: String, key: String, transformation: String, iv: String? = ""): String? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).decryptStr(str.toByteArray())
+
+    @JvmOverloads
+    fun aesDecodeArgsBase64Str(str: String, key: String, transformation: String, iv: String? = ""): String? {
+        val keyBytes = Base64.getDecoder().decode(key)
+        val ivBytes = iv?.takeIf { it.isNotEmpty() }?.let { Base64.getDecoder().decode(it) }
+        return createSymmetricCrypto(transformation, keyBytes, ivBytes).decryptStr(str)
+    }
+
+    @JvmOverloads
+    fun aesBase64DecodeToByteArray(str: String, key: String, transformation: String, iv: String? = ""): ByteArray? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).decrypt(Base64.getDecoder().decode(str))
+
+    @JvmOverloads
+    fun aesBase64DecodeToString(str: String, key: String, transformation: String, iv: String? = ""): String? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).decryptStr(str)
+
+    @JvmOverloads
+    fun aesEncodeToByteArray(data: String, key: String, transformation: String, iv: String? = ""): ByteArray? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).encryptStr(data)
+
+    @JvmOverloads
+    fun aesEncodeToString(data: String, key: String, transformation: String, iv: String? = ""): String? =
+        aesEncodeToByteArray(data, key, transformation, iv)?.let { String(it, Charsets.UTF_8) }
+
+    @JvmOverloads
+    fun aesEncodeToBase64ByteArray(data: String, key: String, transformation: String, iv: String? = ""): ByteArray? =
+        aesEncodeToByteArray(data, key, transformation, iv)?.let { Base64.getEncoder().encode(it) }
+
+    @JvmOverloads
+    fun aesEncodeToBase64String(data: String, key: String, transformation: String, iv: String? = ""): String? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).encryptBase64(data)
+
+    @JvmOverloads
+    fun desDecodeToString(data: String, key: String, transformation: String, iv: String? = ""): String? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).decryptStr(data.toByteArray())
+
+    @JvmOverloads
+    fun desBase64DecodeToString(data: String, key: String, transformation: String, iv: String? = ""): String? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).decryptStr(data)
+
+    @JvmOverloads
+    fun desEncodeToString(data: String, key: String, transformation: String, iv: String? = ""): String? =
+        String(createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).encryptStr(data), Charsets.UTF_8)
+
+    @JvmOverloads
+    fun desEncodeToBase64String(data: String, key: String, transformation: String, iv: String? = ""): String? =
+        createSymmetricCrypto(transformation, key, iv?.takeIf { it.isNotEmpty() }).encryptBase64(data)
+
+    @JvmOverloads
+    fun tripleDESDecodeStr(data: String, key: String, mode: String, padding: String, iv: String? = ""): String? =
+        createSymmetricCrypto("DESede/$mode/$padding", key, iv?.takeIf { it.isNotEmpty() }).decryptStr(data)
+
+    @JvmOverloads
+    fun tripleDESEncodeStr(data: String, key: String, mode: String, padding: String, iv: String? = ""): String? =
+        createSymmetricCrypto("DESede/$mode/$padding", key, iv?.takeIf { it.isNotEmpty() }).encryptBase64(data)
+
+    companion object {
+        private val CN_CHAPTER_PATTERN = java.util.regex.Pattern.compile("(第?)([零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)([章节回卷集部篇])")
+
+        internal fun chineseNumeralToLong(text: String): Long? {
+            if (text.isBlank()) return null
+            val digits = mapOf(
+                '零' to 0L, '〇' to 0L, '一' to 1L, '壹' to 1L, '二' to 2L, '两' to 2L, '贰' to 2L,
+                '三' to 3L, '叁' to 3L, '四' to 4L, '肆' to 4L, '五' to 5L, '伍' to 5L,
+                '六' to 6L, '陆' to 6L, '七' to 7L, '柒' to 7L, '八' to 8L, '捌' to 8L, '九' to 9L, '玖' to 9L,
+            )
+            val units = mapOf('十' to 10L, '拾' to 10L, '百' to 100L, '佰' to 100L, '千' to 1000L, '仟' to 1000L)
+            if (text.length >= 2 && text.all { it in digits }) {
+                var acc = 0L
+                for (ch in text) acc = acc * 10L + digits.getValue(ch)
+                return acc
+            }
+            var total = 0L
+            var section = 0L
+            var number = 0L
+            for (ch in text) {
+                when (ch) {
+                    in digits -> number = digits.getValue(ch)
+                    in units -> {
+                        val unit = units.getValue(ch)
+                        val factor = if (number == 0L && (ch == '十' || ch == '拾')) 1L else number
+                        section += factor * unit
+                        number = 0L
+                    }
+                    '万' -> {
+                        section = (section + number) * 10_000L
+                        total += section
+                        section = 0L
+                        number = 0L
+                    }
+                    else -> return null
+                }
+            }
+            return total + section + number
+        }
+    }
+}
+
+@Keep
+class StudioAsymmetricCrypto(private val transformation: String) {
+    private var publicKey: java.security.PublicKey? = null
+    private var privateKey: java.security.PrivateKey? = null
+
+    private fun keyAlgorithm(): String {
+        val base = transformation.substringBefore('/').trim()
+        return if (base.isEmpty()) "RSA" else base
+    }
+
+    private fun decodeKeyBytes(key: Any): ByteArray = when (key) {
+        is ByteArray -> key
+        is String -> {
+            val cleaned = key
+                .replace(Regex("-----(?:BEGIN|END)[^-]+-----"), "")
+                .replace(Regex("\\s+"), "")
+            try {
+                Base64.getDecoder().decode(cleaned)
+            } catch (_: IllegalArgumentException) {
+                throw StudioSymmetricCrypto.SanitizedInputException()
+            }
+        }
+        else -> throw IllegalArgumentException("密钥必须是 ByteArray 或 Base64/PEM 字符串")
+    }
+
+    fun setPublicKey(key: Any): StudioAsymmetricCrypto {
+        val spec = java.security.spec.X509EncodedKeySpec(decodeKeyBytes(key))
+        publicKey = java.security.KeyFactory.getInstance(keyAlgorithm()).generatePublic(spec)
+        return this
+    }
+
+    fun setPrivateKey(key: Any): StudioAsymmetricCrypto {
+        val spec = java.security.spec.PKCS8EncodedKeySpec(decodeKeyBytes(key))
+        privateKey = java.security.KeyFactory.getInstance(keyAlgorithm()).generatePrivate(spec)
+        return this
+    }
+
+    fun encrypt(data: ByteArray): ByteArray {
+        val pub = publicKey ?: error("未设置公钥（setPublicKey）")
+        return javax.crypto.Cipher.getInstance(transformation).run {
+            init(javax.crypto.Cipher.ENCRYPT_MODE, pub)
+            doFinal(data)
+        }
+    }
+
+    fun encrypt(data: String): ByteArray = encrypt(data.toByteArray(Charsets.UTF_8))
+    fun encryptBase64(data: ByteArray): String = Base64.getEncoder().encodeToString(encrypt(data))
+    fun encryptBase64(data: String): String = encryptBase64(data.toByteArray(Charsets.UTF_8))
+    fun encryptHex(data: ByteArray): String = encrypt(data).joinToString("") { "%02x".format(it) }
+    fun encryptHex(data: String): String = encryptHex(data.toByteArray(Charsets.UTF_8))
+
+    fun decrypt(data: ByteArray): ByteArray {
+        val priv = privateKey ?: error("未设置私钥（setPrivateKey）")
+        return javax.crypto.Cipher.getInstance(transformation).run {
+            init(javax.crypto.Cipher.DECRYPT_MODE, priv)
+            doFinal(data)
+        }
+    }
+
+    fun decryptStr(data: ByteArray): String = String(decrypt(data), Charsets.UTF_8)
+    fun decryptStr(value: String): String {
+        val cipherBytes = try {
+            Base64.getDecoder().decode(value)
+        } catch (_: IllegalArgumentException) {
+            throw StudioSymmetricCrypto.SanitizedInputException()
+        }
+        return decryptStr(cipherBytes)
+    }
+
+    fun decryptBase64Str(value: String): String = decryptStr(value)
+}
+
+@Keep
+class StudioSign(private val algorithm: String) {
+    private var publicKey: java.security.PublicKey? = null
+    private var privateKey: java.security.PrivateKey? = null
+
+    private fun keyAlgorithm(): String {
+        val upper = algorithm.uppercase()
+        return when {
+            upper.contains("ECDSA") -> "EC"
+            upper.contains("DSA") -> "DSA"
+            else -> "RSA"
+        }
+    }
+
+    private fun decodeKeyBytes(key: Any): ByteArray = when (key) {
+        is ByteArray -> key
+        is String -> {
+            val cleaned = key
+                .replace(Regex("-----(?:BEGIN|END)[^-]+-----"), "")
+                .replace(Regex("\\s+"), "")
+            try {
+                Base64.getDecoder().decode(cleaned)
+            } catch (_: IllegalArgumentException) {
+                throw StudioSymmetricCrypto.SanitizedInputException()
+            }
+        }
+        else -> throw IllegalArgumentException("密钥必须是 ByteArray 或 Base64/PEM 字符串")
+    }
+
+    fun setPublicKey(key: Any): StudioSign {
+        val spec = java.security.spec.X509EncodedKeySpec(decodeKeyBytes(key))
+        publicKey = java.security.KeyFactory.getInstance(keyAlgorithm()).generatePublic(spec)
+        return this
+    }
+
+    fun setPrivateKey(key: Any): StudioSign {
+        val spec = java.security.spec.PKCS8EncodedKeySpec(decodeKeyBytes(key))
+        privateKey = java.security.KeyFactory.getInstance(keyAlgorithm()).generatePrivate(spec)
+        return this
+    }
+
+    fun sign(data: ByteArray): ByteArray {
+        val priv = privateKey ?: error("未设置私钥（setPrivateKey）")
+        return java.security.Signature.getInstance(algorithm).run {
+            initSign(priv)
+            update(data)
+            sign()
+        }
+    }
+
+    fun sign(data: String): ByteArray = sign(data.toByteArray(Charsets.UTF_8))
+    fun signHex(data: ByteArray): String = sign(data).joinToString("") { "%02x".format(it) }
+    fun signHex(data: String): String = signHex(data.toByteArray(Charsets.UTF_8))
+    fun signBase64(data: ByteArray): String = Base64.getEncoder().encodeToString(sign(data))
+    fun signBase64(data: String): String = signBase64(data.toByteArray(Charsets.UTF_8))
+
+    fun verify(data: ByteArray, signature: ByteArray): Boolean {
+        val pub = publicKey ?: error("未设置公钥（setPublicKey）")
+        return java.security.Signature.getInstance(algorithm).run {
+            initVerify(pub)
+            update(data)
+            verify(signature)
+        }
+    }
+
+    fun verify(data: String, signatureBase64: String): Boolean =
+        verify(data.toByteArray(Charsets.UTF_8), Base64.getDecoder().decode(signatureBase64))
 }
 
 class StudioSymmetricCrypto(

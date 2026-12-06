@@ -18,6 +18,8 @@
 -keep class com.mina.legadostudio.mcp.** { *; }
 -keep class com.mina.legadostudio.domain.BookSourceValidator { *; }
 -keep class com.mina.legadostudio.domain.BookSourceValidator$* { *; }
+-keep class com.mina.legadostudio.domain.JsStaticAnalyzer { *; }
+-keep class com.mina.legadostudio.domain.JsStaticAnalyzer$* { *; }
 -keep class com.mina.legadostudio.domain.JsTemplates { *; }
 -keep class com.mina.legadostudio.diagnostic.RuntimeFaultStore { *; }
 -keep class com.mina.legadostudio.mcp.McpToolErrors { *; }

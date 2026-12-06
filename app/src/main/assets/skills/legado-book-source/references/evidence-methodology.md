@@ -21,7 +21,8 @@
 | 证据类型 | 工具 | 应如何标注（context notes / 汇报） |
 |---|---|---|
 | 页面快照（observation） | `fetch_page` | 记 `pageId` + URL + HTTP code + 是否 `truncated`/`cacheHit`/`stale`。`truncated=true` 时预览不是全文——基于片段的下界结论要注明（"匹配 N 处"是 `read_page` 读完全文后的数，预览截断时只敢说"至少 N 处"） |
-| 快照上的探针（derivation） | `read_page` / `analyze_html` / `inspect_rule` / `eval_js` | 记探针输入（选择器/JS 原文可略写）+ 关键输出（计数、首节点文本）。探针是"对该快照成立"，快照换了要重验 |
+| 静态 JS / HTML 扫描（observation） | `analyze_js` | 在不执行的前提下扫描 `pageId`/`logId`/内联脚本中的混淆特征、加解密/WebView/Anti-debug 信号与上下文片段，工具返回 `evidenceLevel="observation"`、`staticOnly=true`。静态命中≠实际运行路径，仍需 `eval_js` 或阅读端验证 |
+| 快照/抓包上的探针（derivation） | `read_page` / `analyze_html` / `inspect_rule` / `eval_js` | 记探针输入（选择器/JS 原文可略写）、是否附带 `logId`/`jsLib` + 关键输出（计数、首节点文本、`dumpVars.jsLibLoaded`/`logCount`）。探针是"对该快照/抓包日志成立"，源页变化要重验 |
 | 沙箱规则实跑（runtime evidence，可选分析） | `debug_source` | 记阶段入口（`--章节URL` 等）+ 结果摘要（条数、字数、首项）。这是沙箱内**真实执行**，只覆盖这一次入口这一条链路；不是阶段晋级门槛，阅读端证据优先 |
 | 沙箱联网分析（runtime evidence，可选） | `check_source(auto=true, refresh=true)` | 引用 `verdict.summary` 时必须同报 `stagesRan`/`stagesFailed`：summary 只说明"已跑且可判定的阶段"的结论，`unverified` = 没跑出可判定证据，**不等于**源坏了也不等于能用。只作初筛，不作交付依据 |
 | 阅读端真实执行（runtime evidence，**验收主口径**） | `reader_web_debug` / `reader_web_search` / `reader_web_sync_source` 的 `readerExecution` / `reader_web_page` 页面反馈 | 记录内容版本、阅读配置身份、本次入口、完整终止、实际字段与覆盖阶段。`unverifiable` 不是官方结构化 PASSED，但完整日志和页面可以支持明确范围的样本结论；仅到达阶段不能算通过。阅读端证据是交付判定来源，沙箱结论不覆盖它 |
@@ -38,9 +39,9 @@
 书源场景把这条原则拆成两层：**读规则/读代码是静态，`debug_source`/`check_source`/`eval_js` 是运行**；而**沙箱运行不等于官方 App 运行**。以下边界全部按 unknown 处理，不许外推：
 
 - **`loginCheckJs`**：工坊阶段抓取在收到响应后、`bodyJs` 之前执行该钩子，独立 `eval_js` 不自动执行，JS 内部二次请求也不能假定再次触发。工坊桥接行为和验证中心交互不代表目标阅读版本的实现；沙箱过盾成功不能推出成品源过盾逻辑可用（`verification.md`、`troubleshoot.md` §4）。
-- **`java.getElement(s)`、部分 `java.lang.*`、`headerMap`**：沙箱未实现/不注入，规则在沙箱跑通≠官方 App 能跑（`js-api.md`「明确不可用」清单）；反向同理，`java.bytesToStr` 是沙箱专有、官方未验证。
+- **沙箱已有扩展与未覆盖缺口（`[sandbox_capability_gap]`）**：Studio 沙箱已实现 `java.getElement(s)`、`source.getLoginHeaderMap`/`putLoginHeader`、`cookie.cookieToMap`/`mergeCookies`、`cache.putFile`/`getFile`、`createAsymmetricCrypto`/`createSign`、AES/DES/3DES 常用快捷加解密及 `importScript`/`cacheFile`；但仍有部分 `java.lang.*`、`headerMap` 注入或浏览器/真机特有对象未实现（未实现能力报错含 `[sandbox_capability_gap:...]`），**沙箱跑通≠官方 App 必过，反向同理**；`java.bytesToStr` 等沙箱扩展同样需在目标阅读端复核（`js-api.md`）。
 - **list 型 `result` 的 JS 行为**：`content-rules.md` 注明"真实 App 实测"是清单项——`nextContentUrl`/`nextTocUrl` 的 `<js>` 在沙箱可跑，但 list→String 转换的边界只能到官方 App 验证。
-- **外部 jsLib**：沙箱不加载 `http(s)` 形式的 `jsLib`，只在 `lines` 留诊断。引用外链库的源，沙箱内的 JS 执行证据不覆盖库函数本体。
+- **外部 `jsLib` 与抓包上下文**：`eval_js` / 运行时现已支持从 `http(s)` URL 加载 `jsLib`（`java.importScript(url)` / 书源 `jsLib`），并在 `dumpVars` 返回 `jsLibLoaded`/`executionEnvironment`；但加载失败或引用本地路径库仍只记警告或报 `[sandbox_capability_gap]`，且外链库随时可变，沙箱测试结果仅对取证当时拉取的版本成立。
 - **WebView/字体/验证码链路**：沙箱 `java.webView`/`startBrowserAwait`/`getVerificationCode`/`queryTTF`/`replaceFont` 已接通，但与官方 App 的交互路径不同；沙箱通过 = 逻辑可行，真机交互仍是 unknown。反向同理：沙箱 `queryTTF` 因 transformed glyf 失败、`@webjs:` 10 秒超时、或 `--章节URL` 未带 `webView:true` 导致 `contentRule.webJs` 未执行，都不等于阅读端不可解。页内异步解码、未变换的 cmap/post/name 表、jsLib 函数返回脚本给三参 `java.webView` 都是独立路径。沙箱不作规则标准，以阅读端实测为准。
 - **媒体源（type>0）**：`check_source` 正文链路无法用字数证明可播/可显示，verdict 封顶 `partial`——把"音频/图片源全链路可用"写成结论就是越界。
 - **快照时效**：快照 5 分钟新鲜、闲置 30 分钟过期、跨进程恢复标 `stale`；rrssk 签名按天滚动（`troubleshoot.md` §11）。所有"基于快照"的结论都带时间窗，跨窗复验必须 `refresh=true`。

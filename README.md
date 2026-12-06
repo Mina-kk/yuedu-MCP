@@ -62,7 +62,7 @@ MCP 首页可直接切换 **访问令牌校验**，关闭前有 Vue 确认；设
 
 「接入信息」卡顶部有 **连接模式** 选择：**标准**（默认）直接复制完整描述的服务器链接；**精简** 生成的链接带 `?compact=1`（如 `http://127.0.0.1:58823/mcp?compact=1`），本机/局域网、复制服务器链接、「配置文件客户端（JSON）」整段配置与「仅复制 URL」都统一跟随所选模式。切换只改这里生成的地址：在客户端换成新地址重新连接才生效，已连接会话不自动切换，必要时刷新客户端的工具目录。
 
-精简会话的 `tools/list` 只回每个工具的首句描述、入参 `description` 同样截断（单句超过 100 字符硬截并加 `…`）；工具数量、名称顺序、`inputSchema` 的 `type`/`required`/`enum`/数值约束逐字不变，73 个工具与抓取能力与标准模式完全相同（非基础/进阶权限）。被截掉的完整定义随时经只读资源模板 `studio://tools/{name}` 按名读回（返回 `{"name","description","inputSchema","annotations"}`）。不带该参数的默认行为逐字不变。
+精简会话的 `tools/list` 只回每个工具的首句描述、入参 `description` 同样截断（单句超过 100 字符硬截并加 `…`）；工具数量、名称顺序、`inputSchema` 的 `type`/`required`/`enum`/数值约束逐字不变，74 个工具与抓取能力与标准模式完全相同（非基础/进阶权限）。被截掉的完整定义随时经只读资源模板 `studio://tools/{name}` 按名读回（返回 `{"name","description","inputSchema","annotations"}`）。不带该参数的默认行为逐字不变。
 
 `fetch_page` 首次自动预览的默认长度：普通连接 `responseMode=auto` 为 6000 字符；`preview` 模式无论连接类型缺省 6000；同一 compact 会话的 `auto` 未传 `maxChars` 时降为 2000。显式 `maxChars`（0..12000）始终优先；`reference` 模式与 auto 命中缓存本就不回正文（仅返回 `pageId` 引用），不涉及预览长度。正文仍完整保存在 `pageId`，可照常经 `read_page` 或 `inspect_rule`/`analyze_html`/`eval_js` 引用恢复。
 
@@ -72,13 +72,13 @@ MCP 页可选择目标书源类型：**自动 / 文本 / 音频 / 图片 / 文�
 
 ## MCP 工具一览
 
-共 73 个工具。
+共 74 个工具。
 
 | 分组 | 工具 |
 |---|---|
 | 语料 / 知识 / 技能 | `match_sources` `get_corpus_source` `get_corpus_shard` `search_knowledge` `read_knowledge` `list_skills` `get_skill` `get_skill_reference` `save_skill` `delete_skill` |
 | 任务上下文 | `create_context` `get_context` `list_contexts` `update_context` `clear_context` `read_page` `read_result` |
-| 抓取与解析 | `fetch_page` `analyze_html` `inspect_rule` `eval_js` `webview_render` `webview_eval` |
+| 抓取与解析 | `fetch_page` `analyze_html` `analyze_js` `inspect_rule` `eval_js` `webview_render` `webview_eval` |
 | 字体反爬 | `fetch_font` `get_font_map` |
 | 书源 | `validate_source` `list_sources` `get_source` `save_source` `export_source` `debug_source` `check_source` `analyze_sources` `export_checked_sources` `archive_source_versions` `import_reader` `list_projects` `get_project` `save_project` `delete_projects` |
 | 验证与 Cookie | `browser_verify` `get_verification_status` `get_domain_modes` `set_domain_mode` `get_cookies` `set_cookie` `clear_cookies` `apply_webview_cookies` |
@@ -313,9 +313,9 @@ CSS/XPath 子规则在列表元素自身上求值，裸 `@attr`（如 `chapterUr
 
 ### 语料命中（省 token 第一步）
 
-内置 **17743 个唯一身份书源、1544 个规则特征族**：由 29908 条候选（旧底库 26861 条 + YCK 快照 3047 条）按身份键全库去重与版本仲裁后重建，其中旧底库入选 15898 条、YCK 新入选 1845 条；1443 个待复核键与 2842 个隔离键不进入主库。重建后全局序号 `i` 与族编号 `f` 整体重新编号，与旧版本编号不对应。
+内置 **1283 个唯一身份书源、471 个规则特征族**（2026-06 及之后）：由 23393 条候选（原底库 17743 条 + 2026 年下半年公开书源快照筛选集 5650 条）按身份键全库去重、版本仲裁并按 `--min-update-time 2026-06-01` 过滤后整体重建，其中原底库入选 648 条、新快照入选 635 条；16428 个过旧或缺少可信时间的键、421 个待复核键与 1278 个隔离键不进入主库。重建后全局序号 `i` 与族编号 `f` 整体重新编号，与旧版本编号不对应。
 
-特征族按类型、请求方式和规则风格等特征分组，仅作结构参考，不保证同一 CMS。同一身份键在主库只保留一个版本：规则实质相同的副本合并为一条，规则不同且可信时间可比较时保留较新者，实质冲突且无法以可信时间区分时整键转待复核，不猜「最新」。入选只表示静态质量筛选通过，没有逐条联网验证；2474 条入选记录缺少可信的规则时间，均不声称最新，也不能把总数当成独立站点数或在线可用数。
+特征族按类型、请求方式和规则风格等特征分组，仅作结构参考，不保证同一 CMS。同一身份键在主库只保留一个版本：规则实质相同的副本合并为一条，规则不同且可信时间可比较时保留较新者，实质冲突且无法以可信时间区分时整键转待复核，不猜「最新」。入选只表示静态质量筛选通过且规则时间处于 2026-06-01 至 2026-12 期间，没有逐条联网验证，不能把总数当成独立站点数或在线可用数。
 
 - `match_sources(域名或站名)`：返回 `i`（序号）、`d`（域名）、`f`（族 ID）、`t`（类型）、`g`（特征位掩码：CookieJar / 登录 / 验证码 / Cloudflare / 禁用等）；
 - 命中同域 → `get_corpus_source(i)` 取完整书源做底本最小修改；

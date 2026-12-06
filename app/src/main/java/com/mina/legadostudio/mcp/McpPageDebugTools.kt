@@ -3,9 +3,12 @@ package com.mina.legadostudio.mcp
 import com.google.gson.JsonParser
 import com.mina.legadostudio.network.HttpOrigin
 import io.modelcontextprotocol.kotlin.sdk.server.Server
+import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 internal fun StudioMcpServer.registerPageDebugTools(server: Server) {
     server.tool("fetch_page", "抓取并保存网页上下文。responseMode=auto首次抓取默认返回6000字符预览+pageId（?compact=1连接的auto缺省降为2000）；显式maxChars(0..12000)始终优先，preview模式缺省6000。reference模式或auto命中缓存时不回正文、仅引用。同任务相同URL(含POST)五分钟内复用。用read_page分段/搜索、analyze_html/inspect_rule(pageId)测试，勿重复传HTML。refresh=true强制联网。", fetchSchema(), toolAnnotations = openWrite) { req ->
@@ -111,25 +114,56 @@ internal fun StudioMcpServer.registerPageDebugTools(server: Server) {
             if (hint.isEmpty()) verificationAware(e, req.arguments) else err(e.message.orEmpty() + hint)
         }
     }
-    server.tool("eval_js", "Legado Rhino执行JS；可传pageId，将完整已存正文注入result/src，免去复制HTML。已注入官方同名对象：java（ajax/connect/加解密）、cookie（getCookie/getKey/setCookie=合并/replaceCookie=替换/removeCookie）、cache（put/get/delete/putMemory/getFromMemory，进程内有效）、source（put/get/getVariable/setVariable，debug_source时与书源变量互通）。JS内ajax/connect仍会联网。每次调用都是全新作用域：JS 里 var/函数声明不会带到下一次调用，跨调用要共享数据请显式用 cache.put/get 或 source.put/get；报「Cannot find function / 方法不存在」类错误时对照沙箱可用 API 清单（get_skill_reference(id=legado-book-source, path=references/js-api.md)）。", schema(mapOf("js" to "JavaScript", "baseUrl" to "基础URL", "pageId" to "可选网页快照ID", "dumpVars" to "可选 true=回包附 vars 快照：result/baseUrl 等内置变量当前值"), listOf("js")), toolAnnotations = openWrite) { req ->
+    server.tool("eval_js", "Legado Rhino执行JS；可传pageId或logId，将完整快照或抓包响应正文注入result/src，免去复制HTML；可选jsLib直接注入书源/逆向辅助库做隔离复现。已注入官方同名对象：java（ajax/connect/加解密/非对称/签名/toNumChapter）、cookie（getCookie/getKey/setCookie/cookieToMap/mapToCookie/mergeCookies）、cache（put/get/putFile/getFile/getInt）、source（put/get/getLoginInfo/getLoginHeader）。每次调用全新作用域，报「方法不存在」对照 references/js-api.md。", ToolSchema(properties = buildJsonObject {
+        put("js", stringProp("JavaScript"))
+        put("baseUrl", stringProp("基础URL"))
+        put("pageId", stringProp("可选网页快照ID（与logId互斥）"))
+        putJsonObject("logId") { put("type", "integer"); put("description", "可选HTTP日志ID（与pageId互斥）：将响应正文注入result/src用于逆向解密或重放验算") }
+        put("jsLib", stringProp("可选：书源级 jsLib 字符串（纯JS或JSON远程库映射），本轮注入父作用域供JS调用"))
+    }, required = listOf("js")), toolAnnotations = openWrite) { req ->
         runCatching {
-            val e = req.arguments.str("pageId")?.let { savedEntry(req.arguments, it) }
+            val pageId = req.arguments.str("pageId")
+            val logId = req.arguments.int("logId")
+            require(!(pageId != null && logId != null)) { "pageId/logId不能同时传入" }
+            val e = pageId?.let { savedEntry(req.arguments, it) }
             require(e == null || e.kind == "page") { "需要pageId" }
+            val log = logId?.let { id ->
+                app.database.dao().httpLog(id.toLong()) ?: error("HTTP日志不存在：logId=$id")
+            }
             val js = req.arguments.str("js") ?: return@tool err("js 不能为空")
+            val jsLib = req.arguments.str("jsLib")
             val evalCtxId = contextId(req.arguments)
-            val usedBaseUrl = req.arguments.str("baseUrl") ?: e?.page?.finalUrl.orEmpty()
-            val output = app.runtime.evaluate(js, usedBaseUrl, e?.text,
-                HttpOrigin(sourceAnchor = inheritedAnchor(req.arguments, evalCtxId), contextId = evalCtxId, originKind = "eval_js"))
+            val usedBaseUrl = req.arguments.str("baseUrl")
+                ?: e?.page?.finalUrl
+                ?: log?.let { it.finalUrl.ifBlank { it.url } }
+                ?: ""
+            val inputText: Any? = e?.text ?: log?.responseBody
+            val output = app.runtime.evaluate(
+                js, usedBaseUrl, inputText,
+                HttpOrigin(sourceAnchor = inheritedAnchor(req.arguments, evalCtxId), contextId = evalCtxId, originKind = "eval_js"),
+                jsLib,
+            )
             // 统一带上下文句柄：e==null（未传 pageId）时也要回 contextId，AI 拿得到任务上下文
-            val base = if (e == null) mapOf("contextId" to evalCtxId, "output" to output)
-                else mapOf("contextId" to evalCtxId, "pageId" to e.id, "snapshot" to contexts.metadata(e), "output" to output)
+            val base = when {
+                e != null -> mapOf("contextId" to evalCtxId, "pageId" to e.id, "snapshot" to contexts.metadata(e), "output" to output)
+                log != null -> mapOf("contextId" to evalCtxId, "logId" to log.id, "logUrl" to log.finalUrl.ifBlank { log.url }, "output" to output)
+                else -> mapOf("contextId" to evalCtxId, "output" to output)
+            }
             val result = if (req.arguments.bool("dumpVars") == true) base + mapOf("vars" to mapOf(
-                "result" to output.value, "baseUrl" to usedBaseUrl, "pageId" to (e?.id ?: "")
+                "result" to output.value,
+                "baseUrl" to usedBaseUrl,
+                "pageId" to (e?.id ?: ""),
+                "logId" to (log?.id),
+                "jsLibLoaded" to !jsLib.isNullOrBlank(),
+                "valueChars" to (output.value?.length ?: 0),
+                "logCount" to output.logs.size,
+                "evidenceLevel" to "derivation",
+                "executionEnvironment" to "studio_rhino_sandbox",
             )) else base
             ok(app.gson.toJson(result))
         }.getOrElse { e ->
             val message = e.message.orEmpty()
-            if (message.contains("【API 提示】")) err(message)
+            if (message.contains("【API 提示】") || message.contains("[sandbox_capability_gap")) err(message)
             else verificationAware(e)
         }
     }

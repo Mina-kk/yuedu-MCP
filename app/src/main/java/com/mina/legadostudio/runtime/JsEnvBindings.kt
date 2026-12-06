@@ -22,6 +22,7 @@ import java.util.concurrent.CopyOnWriteArraySet
  */
 object RuntimeLoginStore {
     private val data = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+    private val headers = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
     /** 每个锚点已提示过的桩 API 名，避免每次调用都重复打同一行 warning */
     private val noted = CopyOnWriteArraySet<String>()
 
@@ -32,6 +33,9 @@ object RuntimeLoginStore {
 
     fun map(anchor: String): ConcurrentHashMap<String, String> =
         data.getOrPut(anchor) { ConcurrentHashMap() }
+
+    fun headerMap(anchor: String): ConcurrentHashMap<String, String> =
+        headers.getOrPut(anchor) { ConcurrentHashMap() }
 
     fun noteOnce(anchor: String, api: String, warn: (String) -> Unit) {
         if (noted.add("$anchor|$api")) {
@@ -67,6 +71,34 @@ class CookieJsApi(private val cookies: RuntimeCookieStore?) {
 
     /** 官方 cookie.setWebCookie(url, cookie)：本实现 Runtime 与 WebView 同源，等价 setCookie */
     fun setWebCookie(url: String, cookie: String) = setCookie(url, cookie)
+
+    /** 官方 cookie.cookieToMap(cookie)：解析 Cookie 串为有序 Map */
+    fun cookieToMap(cookie: String?): Map<String, String> = buildMap {
+        cookie.orEmpty().split(';').forEach { part ->
+            val trimmed = part.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0) {
+                val key = trimmed.substring(0, eq).trim()
+                if (key.isNotEmpty()) put(key, trimmed.substring(eq + 1).trim())
+            }
+        }
+    }
+
+    /** 官方 cookie.mapToCookie(cookieMap)：把 Map 拼成 Cookie 串 */
+    fun mapToCookie(cookieMap: Map<*, *>?): String {
+        if (cookieMap.isNullOrEmpty()) return ""
+        return cookieMap.entries.mapNotNull { (k, v) ->
+            val key = k?.toString()?.trim().orEmpty()
+            if (key.isEmpty()) null else "$key=${v?.toString().orEmpty().trim()}"
+        }.joinToString("; ")
+    }
+
+    /** 官方 cookie.mergeCookies(vararg cookies)：按顺序合并多段 Cookie 串 */
+    fun mergeCookies(vararg cookies: String?): String {
+        val merged = linkedMapOf<String, String>()
+        cookies.forEach { merged.putAll(cookieToMap(it)) }
+        return mapToCookie(merged)
+    }
 }
 
 /** 进程内缓存，TTL 语义对齐官方 CacheManager（saveTime 秒，0=不过期）。 */
@@ -127,6 +159,24 @@ open class CacheJsApi(internal val store: RuntimeCacheStore = RuntimeCacheStore)
 
     /** 官方 cache.deleteMemory(key) */
     open fun deleteMemory(key: String) = store.deleteMemory(key)
+
+    /** 官方 cache.putFile(key, value[, saveTime])：沙箱以 TTL 键值隔离存储文本内容 */
+    @JvmOverloads
+    open fun putFile(key: String, value: String, saveTime: Any? = null) =
+        put(FILE_KEY_PREFIX + key, value, saveTime)
+
+    /** 官方 cache.getFile(key) */
+    open fun getFile(key: String): String? = get(FILE_KEY_PREFIX + key)
+
+    /** 官方 cache.getInt / getLong / getDouble / getFloat */
+    open fun getInt(key: String): Int? = get(key)?.trim()?.toIntOrNull()
+    open fun getLong(key: String): Long? = get(key)?.trim()?.toLongOrNull()
+    open fun getDouble(key: String): Double? = get(key)?.trim()?.toDoubleOrNull()
+    open fun getFloat(key: String): Float? = get(key)?.trim()?.toFloatOrNull()
+
+    companion object {
+        private const val FILE_KEY_PREFIX = "__file__:"
+    }
 }
 
 /**
@@ -168,6 +218,12 @@ class SnapshottingCache(store: RuntimeCacheStore = RuntimeCacheStore) : CacheJsA
         super.deleteMemory(key)
         memoryWrites.remove(key)
         record("deleteMemory", key)
+    }
+
+    @Synchronized
+    override fun putFile(key: String, value: String, saveTime: Any?) {
+        super.putFile(key, value, saveTime)
+        record("putFile", key)
     }
 
     /** 执行结束时 memory 键值快照（键按写入序；值为 toString 截断 300 字符） */
@@ -256,6 +312,50 @@ class SourceJsApi(
     fun putLoginInfo(key: String, value: Any?) {
         RuntimeLoginStore.noteOnce(anchor, "source.putLoginInfo", warn)
         RuntimeLoginStore.map(anchor)[key] = value?.toString().orEmpty()
+    }
+
+    /** 官方 source.removeLoginInfo()：清除当前书源的登录信息桩存储 */
+    fun removeLoginInfo() {
+        RuntimeLoginStore.noteOnce(anchor, "source.removeLoginInfo", warn)
+        RuntimeLoginStore.map(anchor).clear()
+    }
+
+    /** 官方 source.getLoginHeader()：登录头 JSON 串；沙箱桩，未写入过返回 null */
+    fun getLoginHeader(): String? {
+        RuntimeLoginStore.noteOnce(anchor, "source.getLoginHeader", warn)
+        return RuntimeLoginStore.headerMap(anchor).takeIf { it.isNotEmpty() }?.let { gson.toJson(it) }
+    }
+
+    /** 官方 source.getLoginHeaderMap()：登录头 Map；沙箱桩 */
+    fun getLoginHeaderMap(): Map<String, String>? {
+        RuntimeLoginStore.noteOnce(anchor, "source.getLoginHeaderMap", warn)
+        return RuntimeLoginStore.headerMap(anchor).takeIf { it.isNotEmpty() }?.toMap()
+    }
+
+    /** 官方 source.putLoginHeader(header)：JSON 对象串整体替换登录头桩存储 */
+    fun putLoginHeader(header: String?) {
+        RuntimeLoginStore.noteOnce(anchor, "source.putLoginHeader", warn)
+        val map = RuntimeLoginStore.headerMap(anchor)
+        map.clear()
+        if (header.isNullOrBlank()) return
+        runCatching {
+            JsonParser.parseString(header).asJsonObject.entrySet()
+                .forEach { map[it.key] = it.value.asString }
+        }
+    }
+
+    /** 官方 source.putLoginHeader(headerMap)：Map 形态重载 */
+    fun putLoginHeader(header: Map<*, *>?) {
+        RuntimeLoginStore.noteOnce(anchor, "source.putLoginHeader", warn)
+        val map = RuntimeLoginStore.headerMap(anchor)
+        map.clear()
+        header?.forEach { (k, v) -> if (k != null) map[k.toString()] = v?.toString().orEmpty() }
+    }
+
+    /** 官方 source.removeLoginHeader()：清除当前书源的登录头桩存储 */
+    fun removeLoginHeader() {
+        RuntimeLoginStore.noteOnce(anchor, "source.removeLoginHeader", warn)
+        RuntimeLoginStore.headerMap(anchor).clear()
     }
 }
 

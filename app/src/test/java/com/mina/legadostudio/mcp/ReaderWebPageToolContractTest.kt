@@ -52,11 +52,11 @@ class ReaderWebPageToolContractTest {
 
     // ---------------- 注册与描述 ----------------
 
-    @Test fun toolCatalogHasExactlySeventyThreeToolsIncludingReaderWebPage() {
+    @Test fun toolCatalogHasExactlySeventyFourToolsIncludingReaderWebPage() {
         val names = Regex("""(?:addTool|tool)\("([^"]+)"""")
             .findAll(mcpSources()).map { it.groupValues[1] }.toList()
-        assertEquals("重复注册会把 tools/list 变成 73 以外的数量", names.size, names.toSet().size)
-        assertEquals("注册工具总数应为 73", 73, names.size)
+        assertEquals("重复注册会把 tools/list 变成 74 以外的数量", names.size, names.toSet().size)
+        assertEquals("注册工具总数应为 74", 74, names.size)
         assertTrue("缺少 reader_web_page", "reader_web_page" in names)
     }
 

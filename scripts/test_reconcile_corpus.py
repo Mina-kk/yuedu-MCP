@@ -899,5 +899,89 @@ class ReconcileCliSmokeTest(ReconcileBase):
         ac.load_and_validate_base(stage2)
 
 
+class MinUpdateTimeCutoffTest(ReconcileBase):
+    """--min-update-time filters stale/untimed candidates while keeping safety."""
+
+    CUTOFF = '2025-05-01'           # 1746057600000 ms (between PAST_MS and PAST2_MS)
+    FRESH_MS = PAST2_MS             # 2025-06-21-ish, >= CUTOFF and <= NOW_MS
+    STALE_MS = PAST_MS              # 2023-11, < CUTOFF
+
+    def test_cutoff_filters_stale_and_untimed_and_tracks_provenance(self):
+        base_sources = [
+            make_source('OldTimed', 'http://old.com/',
+                        extra={'lastUpdateTime': self.STALE_MS}),
+            make_source('Untimed', 'http://untimed.com/'),
+            make_source('AdultStale', 'http://masq.com/',
+                        extra={'bookSourceGroup': '18禁',
+                               'lastUpdateTime': self.STALE_MS}),
+            make_source('BaseFresh', 'http://keep.com/',
+                        extra={'lastUpdateTime': self.FRESH_MS}),
+        ]
+        incoming = [
+            make_source('NewOldConflict', 'http://old.com/',
+                        rules=_chain('$.new_content'),
+                        extra={'lastUpdateTime': self.FRESH_MS}),
+            make_source('CleanFresh', 'http://masq.com/',
+                        extra={'lastUpdateTime': self.FRESH_MS}),
+            make_source('EqualA', 'http://tie.com/',
+                        rules=_chain('$.a'),
+                        extra={'lastUpdateTime': self.FRESH_MS}),
+            make_source('EqualB', 'http://tie.com/',
+                        rules=_chain('$.b'),
+                        extra={'lastUpdateTime': self.FRESH_MS}),
+        ]
+        _, _, stage, report, stats = self.run_reconcile(
+            base_sources, incoming, min_update_time=self.CUTOFF)
+        idx = read_index(stage)
+        rep = self.read_report(report)
+        # OldTimed overridden by NewOldConflict (fresh wins), BaseFresh kept,
+        # Untimed stale, AdultStale+CleanFresh -> review (masquerade guard),
+        # EqualA+EqualB -> review (equal valid time).
+        self.assertEqual(stats['selectedSources'], 2)
+        self.assertEqual(stats['staleKeys'], 1)
+        self.assertEqual(stats['reviewKeys'], 2)
+        names = stage_names(stage)
+        self.assertEqual(names, {'NewOldConflict', 'BaseFresh'})
+        prov = idx['provenance'][-1]
+        self.assertEqual(prov['minUpdateTime'], self.CUTOFF)
+        self.assertEqual(prov['staleKeys'], 1)
+        self.assertEqual(rep['keys']['0|http://untimed.com']['status'], 'stale')
+        self.assertEqual(rep['keys']['0|http://untimed.com']['reason'],
+                         'untimed-before-cutoff')
+        self.assertEqual(rep['keys']['0|http://masq.com']['reason'],
+                         'adult-marker-conflict')
+        self.assertEqual(rep['keys']['0|http://tie.com']['reason'],
+                         'version-conflict-equal-valid-time')
+
+    def test_cutoff_drops_all_old_when_no_fresh_replacement(self):
+        base_sources = [
+            make_source('StaleOnly', 'http://stale.com/',
+                        extra={'lastUpdateTime': self.STALE_MS}),
+        ]
+        incoming = [
+            make_source('FreshOnly', 'http://fresh.com/',
+                        extra={'lastUpdateTime': self.FRESH_MS}),
+        ]
+        _, _, _, report, stats = self.run_reconcile(
+            base_sources, incoming, min_update_time=self.CUTOFF)
+        rep = self.read_report(report)
+        self.assertEqual(stats['selectedSources'], 1)
+        self.assertEqual(stats['staleKeys'], 1)
+        self.assertEqual(rep['keys']['0|http://stale.com']['reason'],
+                         'stale-before-cutoff')
+
+    def test_no_cutoff_preserves_existing_behavior(self):
+        base_sources = [
+            make_source('StaleOnly', 'http://stale.com/',
+                        extra={'lastUpdateTime': self.STALE_MS}),
+            make_source('Untimed', 'http://untimed.com/'),
+        ]
+        _, _, stage, _, stats = self.run_reconcile(base_sources, [])
+        idx = read_index(stage)
+        self.assertEqual(stats['selectedSources'], 2)
+        self.assertEqual(stats['staleKeys'], 0)
+        self.assertNotIn('minUpdateTime', idx['provenance'][-1])
+
+
 if __name__ == '__main__':
     unittest.main()

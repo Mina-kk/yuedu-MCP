@@ -95,17 +95,18 @@ class McpToolCatalogTest {
             "reader_web_debug",
             "reader_web_search",
             "reader_web_page",
+            "analyze_js",
         )
         val missing = required - toolNames()
         assertTrue("missing required tools: $missing", missing.isEmpty())
     }
 
     @Test
-    fun readerWebToolTableHasSeventyThreeTools() {
+    fun toolCatalogHasSeventyFourTools() {
         val names = Regex("""(?:addTool|tool)\("([^"]+)"""")
             .findAll(mcpServerSources()).map { it.groupValues[1] }.toList()
         assertEquals("重复注册的工具体现在计数上", names.size, names.toSet().size)
-        assertEquals("两个阅读端 WS 工具加入后工具总数为 73", 73, names.size)
+        assertEquals("加入 analyze_js 后工具总数为 74", 74, names.size)
     }
 
     @Test

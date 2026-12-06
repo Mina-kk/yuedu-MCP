@@ -60,7 +60,7 @@
 >
 > **jsLib 顶层没有规则绑定。** 函数外不要使用 `java` / `source` / `cookie` / `cache` / `baseUrl` / `result`。函数被规则 JS 调用时，绑定依目标阅读分支：部分分支的 `this` 指向当次规则作用域，函数开头 `const {java, source, cookie, cache} = this` 可用；部分分支 `this` 不是规则作用域，应在规则侧把 `java`/`source` 等作为参数传入（`myFn(java, source, key)`）。沙箱里 `this` 解构能跑，不代表目标阅读端同样绑定；以阅读端日志为准，不要为迁就沙箱改绑定方式。
 >
-> **沙箱不加载外部 jsLib**：`jsLib` 值是 `http(s)://...` 时不会发起网络请求，只在 debug 报告的 `lines` 里留一条诊断；这是沙箱限制，不要仅为沙箱而把外链库内联，保留原写法并用阅读端实测。`eval_js` 不传 source，不会装载任何 jsLib。沙箱能执行 jsLib 不等于阅读端通过。
+> **远程 jsLib 与 `eval_js(jsLib, logId)`**：`debug_source` / `check_source` / `eval_js(jsLib=...)` 支持加载 `http(s)://...` 形式的外部 `jsLib`（经受限 `HttpFetcher` 下载并拒绝内嵌凭据），下载失败会抛出 `[sandbox_capability_gap:remote_js_lib]` 而不是静默跳过。`eval_js` 现支持传 `jsLib` 与 `logId`（把抓包响应注入 `result`/`src`），便于 REA 阶段直接在沙箱复现站点加解密函数；若目标阅读端网络/权限不同，仍以阅读端日志为准。沙箱能执行 jsLib 不等于阅读端通过。
 
 沙箱内 `java` 对象实际提供的方法（以 `RhinoEvaluator.kt` 的 `StudioJsApi` 为准）：
 
@@ -113,6 +113,9 @@ java.webView(html, url, js)   // 三参形式：html 非空时以 url 为 baseUR
                               // 部分阅读分支上 java.webView 是 object 不是函数（调用报「不是函数，它是 object」）。
                               // 跨分支优先 URL 选项 {"webView":true,"webJs":"..."}，不要默认三参调用。
                               // 沙箱可调用不代表目标阅读端可调用。
+java.webViewAjax(html, url, js) // 复用受限 WebView 通道
+java.cacheFile(url, saveTime?)  // 仅支持 http(s) 远程文本缓存（saveTime 秒）；本地路径抛 [sandbox_capability_gap:cacheFile]
+java.importScript(httpUrl)      // 仅支持 http(s) 远程脚本；本地路径抛 [sandbox_capability_gap:importScript]
 java.startBrowserAwait(url, title?, refetch?, html?) // 创建 webview 验证会话→用户在手机验证中心 WebView 过盾→沙箱 WebView 通道抓该 URL（html 非空作交接文档）返回整页源码 StrResponse；取消/超时返回空 body
 java.getVerificationCode(imageUrl) // 单次受限 HTTP 拉真实图片（PNG/JPEG/GIF/WebP，最多 2MB）→手机验证中心看图输入（最长 120 秒）；取消/超时返回空串，拉图失败抛错
 ```
@@ -154,32 +157,47 @@ request()
 priorResponse() // 重定向链前置响应
 ```
 
-**编码：**
+**编码与加解密：**
 ```js
 java.encodeURI(value, charset? = "UTF-8")
-java.base64Encode(value)
+java.base64Encode(value) / java.base64Encode(bytes) / java.base64Encode(value, flags)
 java.base64Decode(value, charset? = "UTF-8")
 java.base64DecodeToByteArray(value)
 java.md5Encode(str) / java.md5Encode16(str)
 java.sha1Encode(value)
 java.sha256Encode(value)
-java.hexEncodeToString(utf8) / java.hexDecodeToString(hex)
+java.digestHex(strOrBytes, algorithm) / java.digestBase64Str(strOrBytes, algorithm)
+java.HMacHex(strOrBytes, algorithm, key) / java.HMacBase64(strOrBytes, algorithm, key)
+java.hexEncodeToString(utf8OrBytes) / java.hexDecodeToString(hex) / java.hexDecodeToByteArray(hex)
 java.strToBytes(v) / java.strToBytes(v, charset)
-java.bytesToStr(b) / java.bytesToStr(b, charset)   // 沙箱注册，但重建前语料仅 2/26861 在用、官方 App 未验证；字节转字符串优先 new Packages.java.lang.String(b, "UTF-8")
+java.bytesToStr(b) / java.bytesToStr(b, charset)   // 沙箱支持，但部分阅读分支差异较大；跨环境字节转字符串优先 new Packages.java.lang.String(b, "UTF-8")
 java.createSymmetricCrypto(transformation, key, iv?) // key/iv 为 UTF-8 String 或 ByteArray；见下文工坊对称加解密边界
 // 返回对象：decrypt(bytes) / decryptStr(bytes或标准Base64字符串) / encrypt(bytes)
 // encryptBase64(UTF-8字符串或bytes) / encryptHex(UTF-8字符串或bytes)
 // encryptStr(str) 返回 ByteArray；encryptBase64Str(str) 是 encryptBase64(str) 别名；Pkcs7Padding 回退 PKCS5Padding
-java.timeFormat(value) / java.timeFormat(value, format)
+java.aesDecodeToByteArray(str, key, transformation, iv?) / java.aesDecodeToString(str, key, transformation, iv?)
+java.aesDecodeArgsBase64Str(str, key, transformation, iv?) // key 与 iv 均为 Base64 串
+java.aesBase64DecodeToByteArray(str, key, transformation, iv?) / java.aesBase64DecodeToString(str, key, transformation, iv?)
+java.aesEncodeToByteArray(data, key, transformation, iv?) / java.aesEncodeToString(data, key, transformation, iv?)
+java.aesEncodeToBase64ByteArray(data, key, transformation, iv?) / java.aesEncodeToBase64String(data, key, transformation, iv?)
+java.desDecodeToString(data, key, transformation, iv?) / java.desBase64DecodeToString(data, key, transformation, iv?)
+java.desEncodeToString(data, key, transformation, iv?) / java.desEncodeToBase64String(data, key, transformation, iv?)
+java.tripleDESDecodeStr(data, key, mode, padding, iv?) / java.tripleDESEncodeStr(data, key, mode, padding, iv?)
+java.createAsymmetricCrypto(transformation) // RSA/EC：setPublicKey / setPrivateKey / encrypt / encryptBase64 / encryptHex / decrypt / decryptStr / decryptBase64Str
+java.createSign(algorithm) // SHA256withRSA 等：setPrivateKey / setPublicKey / sign / signHex / signBase64 / verify
+java.timeFormat(value) / java.timeFormat(value, format) / java.timeFormatUTC(value, format, offsetMs)
+java.toNumChapter(s) // 中文数字章节转阿拉伯数字（如 第十二章 -> 第12章）
 java.htmlFormat(str)
 java.randomUUID()
 java.getWebViewUA()
+java.androidId() / java.deviceID() // 沙箱桩实现：返回固定测试标识并记日志提示
 ```
 
 **Cookie：**
 ```js
 java.getCookie(url) / java.getCookie(url, key)
 java.setCookie(url, cookie)
+java.clearCookie(url)
 ```
 
 **睡眠：**
@@ -197,19 +215,25 @@ cookie.setCookie(url, cookie)
 cookie.replaceCookie(url, cookie)
 cookie.removeCookie(url)
 cookie.setWebCookie(url, cookie)
+cookie.cookieToMap(cookie) / cookie.mapToCookie(cookieMap) / cookie.mergeCookies(...cookies)
 
 // cache
-cache.put(key, value)
+cache.put(key, value, saveTime?)
 cache.get(key)
 cache.delete(key)
 cache.putMemory(key, value)
 cache.getFromMemory(key)
 cache.deleteMemory(key)
+cache.putFile(key, value, saveTime?) / cache.getFile(key)
+cache.getInt(key) / cache.getLong(key) / cache.getDouble(key) / cache.getFloat(key)
 
 // source
+source.getKey()
 source.getVariable / source.setVariable / source.putVariable
 source.put(key, value)
 source.get(key)
+source.getLoginInfo([key]) / source.getLoginInfoMap() / source.putLoginInfo(json|map|key, value) / source.removeLoginInfo()
+source.getLoginHeader() / source.getLoginHeaderMap() / source.putLoginHeader(json|map) / source.removeLoginHeader()
 
 // book（官方 Book 属性在沙箱可读写；一次 debug 链路内同一实例，调试阶段会逐字段回填）
 book.bookUrl / book.tocUrl / book.origin / book.originName
@@ -236,7 +260,7 @@ chapter.putLyric(v) / chapter.putImgUrl(v) / chapter.update()
 **Studio 沙箱限制（不代表目标阅读端不可用）：**
 
 - 沙箱中 `java.lang.*` 除 `Thread.sleep` 外不可用（如 `java.util.List`、`java.lang.System`）；字符串构造可用 `new Packages.java.lang.String(...)`。真实阅读端的可用性依目标分支，以阅读端日志为准。
-- 沙箱未实现 `java.currentTimeMillis` / `java.decodeURI` / `java.utf8ToGbk` / `java.getElement` / `java.getElements`；不要据此推断目标阅读端也不可用，保留原写法并在阅读端实测。
+- 沙箱已实现 `java.getElement` / `java.getElements`、`java.toNumChapter`、`java.createAsymmetricCrypto` / `java.createSign` 及 AES/DES/3DES 便捷方法、`http(s)` `java.cacheFile` / `java.importScript`；但仍未实现 `java.currentTimeMillis` / `java.decodeURI` / `java.utf8ToGbk` / `java.t2s` / `java.s2t` / 本地文件读写 / `java.getZip*`。不要据此推断目标阅读端不可用，保留原写法并在阅读端实测。
 - `java.bytesToStr` 是 Studio 沙箱专有，官方 App 未验证；需要跨环境时先以目标阅读端实测确认，不要仅为沙箱改写规则。
 - 沙箱的 `org.jsoup.Jsoup.parse` 等 Java 包路径直调可能不可用（例如报「parse 不是函数，它是 object」）；沙箱注入了全局 `Jsoup` 代理对象。真实阅读端通常可用 `org.jsoup.Jsoup`；沙箱报错时属于沙箱限制，保留原写法并以阅读端日志为准。
 - Rhino 里 java 方法返回的 `java.lang.String` 直接 `.replace(/正则/, ...)` 会报「选择不明确」，必须先 `String()` 包一层；域名等纯文本替换直接 `.replace("a","b")`

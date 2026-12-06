@@ -206,6 +206,32 @@ class EmbeddedLegadoRuntime(
         rhino.evaluate(js, baseUrl, previous, origin = origin)
     }
 
+    override suspend fun evaluate(
+        js: String,
+        baseUrl: String,
+        previous: Any?,
+        origin: HttpOrigin?,
+        jsLib: String?,
+    ): RhinoEvaluator.Result = withContext(Dispatchers.IO) {
+        val rawLib = jsLib?.takeIf { it.isNotBlank() }
+        if (rawLib == null) {
+            return@withContext rhino.evaluate(js, baseUrl, previous, origin = origin)
+        }
+        val spec = ReaderRequestTemplate.parseJsLibSpec(rawLib)
+        val loaded = if (spec.remoteUrls.isEmpty()) {
+            ReaderRequestTemplate.JsLibLoadResult(spec.inlineParts, emptyList())
+        } else {
+            ReaderRequestTemplate.loadJsLib(
+                raw = rawLib,
+                sourceUrl = baseUrl,
+                fetcher = { url -> fetchJsLibSource(url, origin) },
+            )
+        }
+        val joined = loaded.inlineSources.joinToString("\n")
+        val bindings = if (joined.isNotBlank()) mapOf<String, Any?>(RhinoEvaluator.BINDING_JSLIB to { joined }) else emptyMap()
+        rhino.evaluate(js, baseUrl, previous, bindings = bindings, origin = origin)
+    }
+
     override fun validate(sourceJson: String) = validator.validate(sourceJson)
 
     private suspend fun debugInfo(root: JsonObject, value: String, state: MutableMap<String, String>, cacheFetch: (suspend (HttpFetcher.FetchRequest) -> HttpFetcher.FetchResult)?, origin: HttpOrigin?, jsLibBindings: Map<String, Any?> = emptyMap(), book: BookJsApi = BookJsApi(), jsLibNote: String? = null, runtimeState: ReaderRuntimeState? = null): LegadoRuntime.DebugReport {

@@ -48,15 +48,22 @@ description: 对目标做逆向取证时使用——含 JS/Web 加密接口、AP
 
 | 上游方法/证据需求 | 本 MCP 工具 | 说明 |
 |---|---|---|
-| 抓原始网页 | `fetch_page` / `analyze_html` / `read_page` | 抓取页面、分析 HTML、读取快照正文。 |
-| 规则与 JS 求值 | `inspect_rule` / `eval_js` | 在快照或书源沙箱中运行规则/JS，不等同于阅读端运行。 |
-| 真实 WebView 渲染 | `webview_render` | 获取真实 WebView 渲染后的 DOM/HTML。 |
-| 受限抓包 | `capture_once` / `webview_capture` | `webview_capture` 是 OkHttp 供给/观察，不是 WebView 原生网络栈。 |
+| 抓原始网页 / 字体 | `fetch_page` / `analyze_html` / `read_page` / `fetch_font` / `get_font_map` | 抓取页面、分析 HTML、读取快照正文与字体反爬映射。 |
+| 静态 JS / HTML 结构扫描 | `analyze_js` | 在不执行的前提下扫描 `pageId`/`logId`/内联脚本中的混淆形态、Crypto/WebView/Anti-debug/Signer 信号与上下文片段，标记为 `observation`（`staticOnly=true`）。 |
+| 规则与 JS 沙箱求值 | `inspect_rule` / `eval_js` | 在快照、抓包日志（`logId`）或书源 Rhino 沙箱中运行规则/JS，支持前置 `jsLib`（含外链 `http(s)` 库）、`source.getLoginHeaderMap`/`cookie`/`cache`/`AES`/`RSA`/`Sign` 等常用宿主 API，并返回 `jsLibLoaded`/`logCount`/`executionEnvironment` 供环境差异排查；不等同于阅读端运行。 |
+| 真实 WebView 渲染与探针 | `webview_render` / `webview_eval` | 获取真实 WebView 渲染后的 DOM/HTML，并在渲染页上下文直接执行只读 JS 探针以对比沙箱差异。 |
+| 受限抓包与资源读取 | `capture_once` / `webview_capture` / `get_capture_resource` | `webview_capture` 是 OkHttp 供给/观察，不是 WebView 原生网络栈；可用 `get_capture_resource` 读取抓包记录头/体并交给 `analyze_js` 或 `eval_js(logId=...)`。 |
 | 阅读端观察与执行 | `reader_web_status` / `reader_web_sync_source` / `reader_web_debug` / `reader_web_page` / `reader_web_verify` | `reader_web_page` 仅限用户已配置的阅读网页，不是通用浏览器。 |
+
+## 手机端 REA ↔ 沙箱闭环工作流
+
+1. **取样与静态建图（`observation`）**：先用 `fetch_page` / `capture_once` / `get_capture_resource` 取回目标页或 JS 资源，立即调用 `analyze_js` 定位加密入口、密钥/IV 线索、反混淆信号与环境依赖范围，不要在未读结构前盲目整段丢进沙箱。
+2. **沙箱重放与局部验证（`derivation`）**：把待验证片段、目标参数与前置 `jsLib` 传给 `eval_js`（可直接关联 `pageId` 或 `logId`），利用 `logs` 与 `dumpVars` 核对输入输出；若报 `[sandbox_capability_gap:...]`，立刻记录环境缺口，改用 `webview_eval` 或 `reader_web_debug` 核对真机/浏览器环境。
+3. **证据分层与覆盖边界**：静态命中（`analyze_js`）≠ 动态执行；沙箱求值（`eval_js`）≠ 官方阅读端实测（`reader_web_debug` / `reader_web_verify`）。涉及多路径/多分支时必须在结论中写明已覆写与未覆盖范围。
 
 ## 手机端不可用
 
-REA 提到以下能力时，在本 App 未覆盖，不能声称已执行：Ghidra、IDA、JEB、Hopper、Frida、ADB、通用浏览器场景录制、AgentEnv（见 `references/reverse-engineer-anything__references__environments.md`）。
+REA 提到以下能力时，在本 App 未覆盖，不能声称已执行：Ghidra、IDA、JEB、Hopper、Frida、ADB、通用浏览器场景录制、AgentEnv（见 `references/reverse-engineer-anything__references__environments.md`）、Linux 桌面应用构建环境（见 `references/reverse-engineer-anything__references__desktop-build.md`）。
 
 **书源冲突红线**：沙箱（`check_source` / `debug_source` / `eval_js`）与阅读端（`reader_web_*`）证据冲突时，属于冲突证据，支持与反对两侧并列记录，以阅读端为准；禁止仅为让沙箱通过而修改书源规则。
 
@@ -70,6 +77,7 @@ REA 提到以下能力时，在本 App 未覆盖，不能声称已执行：Ghidr
 - `references/reverse-engineer-anything__references__evidence-workflows.md`：证据、比较与验证工作流。
 - `references/reverse-engineer-anything__references__connection-and-recovery.md`：连接与恢复。
 - `references/reverse-engineer-anything__references__environments.md`：与书源制作关系弱，仅在需要复现 Web 应用时参考。
+- `references/reverse-engineer-anything__references__desktop-build.md`：与书源制作关系弱，仅在需要构建 Linux 桌面应用环境时参考（手机端不可用）。
 - `references/rea-tool-design__SKILL.md`：REA 工具契约设计（改 MCP 工具时参考）。
 - 书源实战案例：见 `knowledge/` 的 `js-reverse-s0-methodology.md`、`js-reverse-s2-basic.md`、`js-reverse-s2-advanced.md`、`js-reverse-s2-booksource.md`、`JS挑战与动态搜索避坑实战-阿里书屋.md`，以及技能 `legado-book-source` 的 `references/evidence-methodology.md`（书源调试语境的证据分级落地）。
 

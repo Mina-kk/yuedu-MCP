@@ -434,10 +434,44 @@ def _pick_tiebreak(cands):
     return best
 
 
-def decide_bucket(members):
+def parse_min_update_time(value):
+    """Parse --min-update-time cutoff into (epoch_ms|None, label|None).
+
+    Accepts YYYY-MM-DD (UTC midnight), ISO-8601 datetime, or numeric epoch
+    seconds (>=1e9) / milliseconds (>=1e12).
+    """
+    if value is None:
+        return None, None
+    s = str(value).strip()
+    if not s:
+        return None, None
+    if re.match(r'^\d{4}-\d{2}-\d{2}$', s):
+        dt = datetime.strptime(s, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000), s
+    if re.match(r'^-?\d+$', s):
+        n = int(s)
+        if n >= 1e12:
+            ms = n
+        elif n >= 1e9:
+            ms = n * 1000
+        else:
+            raise ValueError('invalid --min-update-time epoch: %r' % value)
+        label = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        return ms, label
+    try:
+        iso = s[:-1] + '+00:00' if s.endswith('Z') else s
+        dt = datetime.fromisoformat(iso)
+    except ValueError as e:
+        raise ValueError('invalid --min-update-time: %r' % value) from e
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000), s
+
+
+def decide_bucket(members, min_update_time_ms=None):
     """Return (status, winner|None, reason, notes) for one identity bucket.
 
-    status in {'winner', 'review', 'quarantine'}.
+    status in {'winner', 'review', 'stale', 'quarantine'}.
     """
     eligible = [m for m in members if m['quarantineReason'] is None]
     adult_marked = [m for m in members if m['adult']]
@@ -450,7 +484,20 @@ def decide_bucket(members):
         # masquerade; never ship it blindly.
         return 'review', None, 'adult-marker-conflict', {}
 
-    mains = [m for m in eligible if m['substance']['mainEligible']]
+    if min_update_time_ms is not None:
+        fresh_eligible = [
+            m for m in eligible
+            if m['timeMs'] is not None and m['timeMs'] >= min_update_time_ms
+        ]
+        if not fresh_eligible:
+            has_timed = any(m['timeMs'] is not None for m in eligible)
+            reason = 'stale-before-cutoff' if has_timed else 'untimed-before-cutoff'
+            return 'stale', None, reason, {}
+        pool = fresh_eligible
+    else:
+        pool = eligible
+
+    mains = [m for m in pool if m['substance']['mainEligible']]
     if not mains:
         return 'review', None, 'substantive-not-main-eligible', {}
 
@@ -569,7 +616,10 @@ def detect_base_n(index, override=None):
 
 
 def reconcile_corpus(base_dir, src_path, stage_dir, report_path=None,
-                     merge_source='unknown', base_sources=None, now_ms=None):
+                     merge_source='unknown', base_sources=None, now_ms=None,
+                     min_update_time=None):
+    min_update_time_ms, min_update_time_label = parse_min_update_time(
+        min_update_time)
     base_dir = os.path.abspath(base_dir)
     src_path = os.path.abspath(src_path)
     stage_dir = os.path.abspath(stage_dir)
@@ -660,11 +710,13 @@ def reconcile_corpus(base_dir, src_path, stage_dir, report_path=None,
         'identityKeys': len(buckets),
         'winnerKeys': 0,
         'reviewKeys': 0,
+        'staleKeys': 0,
         'quarantineKeys': 0,
         'overlapKeys': 0,
         'selectedSources': 0,
         'loserCandidates': 0,
         'reviewCandidates': 0,
+        'staleCandidates': 0,
         'quarantinedCandidates': 0,
         'selectedOldSources': 0,
         'selectedIncomingSources': 0,
@@ -680,7 +732,8 @@ def reconcile_corpus(base_dir, src_path, stage_dir, report_path=None,
         sides = {m['side'] for m in members}
         if len(sides) > 1:
             stats['overlapKeys'] += 1
-        status, winner, reason, notes = decide_bucket(members)
+        status, winner, reason, notes = decide_bucket(
+            members, min_update_time_ms=min_update_time_ms)
         entry = {
             'status': status,
             'reason': reason,
@@ -725,13 +778,21 @@ def reconcile_corpus(base_dir, src_path, stage_dir, report_path=None,
                     stats['quarantinedCandidates'] += 1
                 else:
                     stats['reviewCandidates'] += 1
+        elif status == 'stale':
+            stats['staleKeys'] += 1
+            for m in members:
+                if m['quarantineReason'] is not None:
+                    stats['quarantinedCandidates'] += 1
+                else:
+                    stats['staleCandidates'] += 1
         else:
             stats['quarantineKeys'] += 1
             stats['quarantinedCandidates'] += len(members)
         audit_keys[key] = entry
 
     accounted = (stats['selectedSources'] + stats['loserCandidates']
-                 + stats['reviewCandidates'] + stats['quarantinedCandidates'])
+                 + stats['reviewCandidates'] + stats['staleCandidates']
+                 + stats['quarantinedCandidates'])
     if accounted != stats['totalCandidates']:
         raise AssertionError('candidate accounting broken: %d != %d'
                              % (accounted, stats['totalCandidates']))
@@ -817,6 +878,8 @@ def reconcile_corpus(base_dir, src_path, stage_dir, report_path=None,
                     'baseSources': base_n,
                     'incomingSources': len(incoming),
                     'nowMs': now_ms,
+                    'minUpdateTime': min_update_time_label,
+                    'minUpdateTimeMs': min_update_time_ms,
                 },
                 'stats': stats,
                 'keys': audit_keys,
@@ -827,7 +890,7 @@ def reconcile_corpus(base_dir, src_path, stage_dir, report_path=None,
 
         # ---- provenance: append the rebuild entry, keep history ----
         prov = list(stage_index.get('provenance') or [])
-        prov.append({
+        prov_entry = {
             'mergePolicy': 'global-dedupe-rebuild',
             'source': merge_source,
             'baseIndexSha256': _sha256_file(base['index_path']),
@@ -844,7 +907,12 @@ def reconcile_corpus(base_dir, src_path, stage_dir, report_path=None,
             'quarantinedKeys': stats['quarantineKeys'],
             'auditSha256': audit_sha,
             'generatedDate': gen_date,
-        })
+        }
+        if min_update_time_ms is not None:
+            prov_entry['minUpdateTime'] = min_update_time_label
+            prov_entry['minUpdateTimeMs'] = min_update_time_ms
+            prov_entry['staleKeys'] = stats['staleKeys']
+        prov.append(prov_entry)
         stage_index['provenance'] = prov
         with open(os.path.join(stage_dir, 'index.json'), 'w',
                   encoding='utf-8') as f:
@@ -900,11 +968,16 @@ def main():
                         '(all n records) and for append-only bases that carry '
                         'provenance.firstSourceIndex; when given it must '
                         'agree with the resolved boundary')
+    p.add_argument('--min-update-time', default=None,
+                   help='optional cutoff (YYYY-MM-DD, ISO-8601, or epoch s/ms); '
+                        'candidates missing a valid lastUpdateTime or older '
+                        'than this cutoff are excluded as stale')
     args = p.parse_args()
     try:
         reconcile_corpus(args.base, args.src, args.stage, args.report,
                          merge_source=args.merge_source,
-                         base_sources=args.base_sources)
+                         base_sources=args.base_sources,
+                         min_update_time=args.min_update_time)
     except Exception as e:
         print('reconcile_corpus failed: %s' % e, file=sys.stderr)
         sys.exit(1)

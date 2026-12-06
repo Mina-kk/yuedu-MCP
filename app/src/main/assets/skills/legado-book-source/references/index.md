@@ -64,6 +64,7 @@ MCP 连接故障属于环境故障。先恢复连接，不以本地猜测代替�
 | 阅读 Web 未配置/不可达、网页打不开、接口不匹配、同步冲突、阅读端只回日志 | `references/verification.md`「阅读端检验口径」；读 `reader_web_status` 的 `status`/`apiProfile`/`webPageReachable`/`allowedNextActions` 再决定重试、改用网页工具或登记未覆盖 |
 | 403、验证盾、跳转、UA、Cookie | `references/verification.md`, `references/troubleshoot.md` |
 | JS 报错、Rhino 兼容、java.* 用法 | `references/basics.md`, `references/js-api.md`, `references/js-tutorial.md` |
+| JS 混淆定位、加解密签名线索、沙箱与 WebView/真机环境差异排查 | 先 `analyze_js`（扫描 `pageId`/`logId`/脚本），再 `eval_js(jsLib, logId)` 沙箱重放或 `webview_eval`；配套 `references/js-api.md`、`references/evidence-methodology.md` 与 `reverse-engineering` 技能 |
 | 目录倒序、章节乱序、过滤广告章节 | `references/js-tutorial.md` |
 | 发现页 JSON、分类和按钮布局 | `references/discovery.md` |
 | 漫画图片不显示、403、懒加载或解密 | `references/comic.md`, `references/troubleshoot.md` |
@@ -84,7 +85,7 @@ MCP 连接故障属于环境故障。先恢复连接，不以本地猜测代替�
 - 逆向迁移到书源（调试通道、生态判定、过反爬底线、靶场→书源映射）：`knowledge/js-reverse-s2-booksource.md`
 - 官方规则教程蒸馏（字段地图 / 搜索地址 / 调试方法 / 列表规则三语法，规则语义争议的最高准则）：`knowledge/legado-rules-map.md`
 
-目标站出现动态签名/加密参数/动态 Cookie/字体反爬时，先按 `js-reverse-s2-basic.md` 的反爬六分类定位类型，再按对应专题操作；结论用 `eval_js` 验证后写进书源规则。
+目标站出现动态签名/加密参数/动态 Cookie/字体反爬时，先用 `analyze_js` 扫描抓包或页面脚本定位信号，按 `js-reverse-s2-basic.md` 的反爬六分类判定通道，再把参数与 `jsLib` 放进 `eval_js`（支持直接关联 `pageId`/`logId`）沙箱重放，必要时结合 `webview_eval` 与 `reader_web_debug` 验证后写进书源规则。
 
 ## 探针原则
 

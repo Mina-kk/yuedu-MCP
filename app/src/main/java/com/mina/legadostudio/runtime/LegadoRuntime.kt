@@ -71,5 +71,13 @@ interface LegadoRuntime {
     /** 带逐事务来源的 JS 求值（JS 内 ajax/connect/webView 请求会带上该来源）。 */
     suspend fun evaluate(js: String, baseUrl: String, previous: Any?, origin: HttpOrigin?): RhinoEvaluator.Result =
         evaluate(js, baseUrl, previous)
+    /** 带逐事务来源与可选 jsLib 的 JS 求值（供 REA 验证提取出的加密/辅助 JS 库）。 */
+    suspend fun evaluate(
+        js: String,
+        baseUrl: String,
+        previous: Any?,
+        origin: HttpOrigin?,
+        jsLib: String?,
+    ): RhinoEvaluator.Result = evaluate(js, baseUrl, previous, origin)
     fun validate(sourceJson: String): BookSourceValidator.Report
 }
